@@ -13,10 +13,11 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    Ellipse, EndPaint, FillRect, GetDC, GetDIBits, GetMonitorInfoW, GetTextExtentPoint32W, HBRUSH,
-    HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    PAINTSTRUCT, ROP_CODE, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS,
+    ClientToScreen, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetDIBits, GetMonitorInfoW,
+    GetPixel, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PS_SOLID, PAINTSTRUCT, ROP_CODE,
+    ReleaseDC, RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
     TRANSPARENT, TextOutW,
 };
 use windows::Win32::System::Com::{
@@ -43,9 +44,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW,
     FindWindowW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetAncestor, GetClassNameW,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetParent, GetWindowLongPtrW,
-    GetWindowRect, HICON, HMENU, HWND_NOTOPMOST, IDC_ARROW, IsIconic, IsWindowVisible, KillTimer,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, LoadCursorW, MENU_ITEM_FLAGS, MF_BYCOMMAND,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    GetWindowRect, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsIconic,
+    IsWindowVisible, KillTimer, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, LoadCursorW,
+    MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SW_HIDE,
     SW_SHOWNA, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
@@ -53,7 +55,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
     TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS,
-    WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER,
     WNDCLASS_STYLES, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -65,7 +68,7 @@ use crate::hidwatch;
 use crate::icon;
 use crate::model::{Device, Snapshot};
 use crate::settings::{MAX_TEXT_PCT, MIN_TEXT_PCT, Settings};
-use crate::theme::{self, rgb};
+use crate::theme;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -86,22 +89,30 @@ const DEVICE_TIMER: usize = 2;
 /// blocking the UI thread.
 const RECREATE_TIMER: usize = 3;
 const RECREATE_RETRY_MS: u32 = 500;
+/// 形态=图标 时的悬停提示延时：给鼠标穿过多个设备留出时间，避免提示连闪。
+const TIP_TIMER: usize = 4;
+const TIP_DELAY_MS: u32 = 400;
 const STRIP_HEIGHT: i32 = 40; // fallback floating height (no taskbar found)
 const MIN_STRIP_HEIGHT: i32 = 24; // floor for degenerate taskbar rects
 const MIN_STRIP_WIDTH: i32 = 40; // floor when clamping the strip width
 const MARGIN_X: i32 = 6;
-const DOT: i32 = 8;
+// ---- 文字形态：状态点 + 设备名 + 电量（全部为 96 DPI 设计值，经 Metrics::st 缩放）
+const DOT: i32 = 6;
 const DOT_GAP: i32 = 6;
-const NAME_PILL_GAP: i32 = 6;
-const DEV_GAP: i32 = 16;
-const PILL_PAD: i32 = 5;
+const NAME_GAP: i32 = 6; // 设备名 → 电量
+const DEV_GAP: i32 = 14; // 设备 → 设备
+// ---- 图标形态：迷你电池字形（含正极端子）+ 电量
+const GLYPH_W: i32 = 17;
+const GLYPH_H: i32 = 10;
+const GLYPH_GAP: i32 = 6; // 字形 → 电量
+const GLYPH_DEV_GAP: i32 = 12;
 const TASKBAR_RESERVE: i32 = 200; // px reserved for tray/clock when tray not measurable
 const GAP_TRAY: i32 = 6; // gap between our strip and the tray cluster
 const LEFT_INSET: i32 = 10;
 static RAW_INPUT_LOGS: AtomicU32 = AtomicU32::new(0);
 
-// overflow "+n" pill + full-device popup panel
-const OVERFLOW_PILL_MIN: i32 = 44; // reserved width for the "+n" pill incl. gap
+// overflow "+n" affordance + full-device popup panel
+const OVERFLOW_PILL_MIN: i32 = 44; // reserved width for the "+n" label incl. gap
 const PANEL_ROW_H: i32 = 26;
 const PANEL_PAD: i32 = 10;
 const PANEL_GAP_X: i32 = 12;
@@ -127,6 +138,9 @@ const MID_FONT_S: usize = 1020;
 const MID_FONT_M: usize = 1021;
 const MID_FONT_L: usize = 1022;
 const MID_FONT_XL: usize = 1023;
+/// 形态切换（显示 → 形态）：文字 / 图标。
+const MID_STYLE_TEXT: usize = 1024;
+const MID_STYLE_GLYPH: usize = 1025;
 const MID_DEV_BASE: usize = 3100;
 /// 「重命名设备」子菜单条目 id 基址（避开 MID_DEV_BASE..+MAX_MENU_DEVICES=3116）。
 const MID_RENAME_BASE: usize = 3300;
@@ -182,7 +196,7 @@ const BASE_DPI: i32 = 96;
 // 设计值（96 DPI 下的像素高）。16 在 150% 缩放下是 24px，用户反馈偏大，
 // 降到 13（150% 下 19.5px），并交给"字号"档位继续微调。
 const NAME_FONT_PT: i32 = 13;
-const PILL_FONT_PT: i32 = 12;
+const VALUE_FONT_PT: i32 = 13;
 
 // ---------------------------------------------------------------------------
 pub struct App {
@@ -198,7 +212,7 @@ pub struct App {
     last_low: Mutex<HashMap<String, Instant>>,
     pending_alerts: Mutex<Vec<String>>,
     name_font: AtomicI64,
-    pill_font: AtomicI64,
+    value_font: AtomicI64,
     tray_icon: Mutex<i64>,
     strip_visible: AtomicBool,
     /// Auto-hidden because a fullscreen app (e.g. fullscreen video) is active.
@@ -237,6 +251,16 @@ pub struct App {
     /// 缓存 settings.text_pct：metrics() 会被已在持锁路径上调用，不能再锁 settings
     /// （std Mutex 不可重入，会死锁）。
     text_pct: AtomicI32,
+    /// 条的色键色 = 采样到的条背后底色；也是文字/图形抗锯齿边缘的混合对象。
+    theme_key: AtomicU32,
+    /// 形态=图标：每个设备在客户区里的 [left, right) 热区（悬停提示用）。
+    cells: Mutex<Vec<(i32, i32)>>,
+    /// 悬停提示窗口（0 = 尚未创建）。
+    tip_hwnd: AtomicI64,
+    /// 悬停提示正在显示的文本（形态=图标 时是设备名）。
+    tip_text: Mutex<String>,
+    /// 鼠标当前压在哪个设备热区上（-1 = 不在任何设备上）。
+    hover_cell: AtomicI32,
 }
 
 /// Where the strip window currently sits, in whichever coordinate space is
@@ -305,7 +329,7 @@ impl App {
             last_low: Mutex::new(HashMap::new()),
             pending_alerts: Mutex::new(Vec::new()),
             name_font: AtomicI64::new(0),
-            pill_font: AtomicI64::new(0),
+            value_font: AtomicI64::new(0),
             tray_icon: Mutex::new(0),
             strip_visible: AtomicBool::new(true),
             fs_hidden: AtomicBool::new(false),
@@ -326,6 +350,11 @@ impl App {
             dpi: AtomicI32::new(BASE_DPI),
             embed_fail_logged: AtomicU32::new(0),
             text_pct: AtomicI32::new(cfg_text_pct),
+            theme_key: AtomicU32::new(theme::FALLBACK_KEY),
+            cells: Mutex::new(Vec::new()),
+            tip_hwnd: AtomicI64::new(0),
+            tip_text: Mutex::new(String::new()),
+            hover_cell: AtomicI32::new(-1),
         })
     }
 
@@ -349,7 +378,7 @@ impl App {
     fn recreate_fonts(&self) {
         let m = self.metrics();
         let old_name = self.name_font.swap(0, Ordering::Relaxed);
-        let old_pill = self.pill_font.swap(0, Ordering::Relaxed);
+        let old_pill = self.value_font.swap(0, Ordering::Relaxed);
         unsafe {
             if old_name != 0 {
                 let _ = DeleteObject(HGDIOBJ(old_name as _));
@@ -358,12 +387,14 @@ impl App {
                 let _ = DeleteObject(HGDIOBJ(old_pill as _));
             }
         }
+        // 设备名用常规字重：小字号下半粗体会把笔画糊成一团，而描边早已经去掉。
+        // 电量数字保持半粗，作为一行里唯一的强调元素。
         self.name_font.store(
-            create_font(-m.st(NAME_FONT_PT), 600).0 as i64,
+            create_font(-m.st(NAME_FONT_PT), 400).0 as i64,
             Ordering::Relaxed,
         );
-        self.pill_font.store(
-            create_font(-m.st(PILL_FONT_PT), 700).0 as i64,
+        self.value_font.store(
+            create_font(-m.st(VALUE_FONT_PT), 600).0 as i64,
             Ordering::Relaxed,
         );
     }
@@ -422,8 +453,8 @@ impl App {
     fn name_font(&self) -> HFONT {
         HFONT(self.name_font.load(Ordering::Relaxed) as _)
     }
-    fn pill_font(&self) -> HFONT {
-        HFONT(self.pill_font.load(Ordering::Relaxed) as _)
+    fn value_font(&self) -> HFONT {
+        HFONT(self.value_font.load(Ordering::Relaxed) as _)
     }
     fn tray_hicon(&self) -> Option<HICON> {
         let v = *self.tray_icon.lock().unwrap();
@@ -685,6 +716,9 @@ impl App {
             // layout_and_resize() applies visibility per strip_visibility().
             self.heal_embedding();
             self.layout_and_resize();
+            // last_place 就绪后立刻采一次底色：第一帧就用真实任务栏色，
+            // 而不是兜底色（兜底色画出来的文字边缘会带一圈错误的混合色）。
+            self.refresh_theme();
 
             if self.demo_mode.load(Ordering::Relaxed) {
                 self.layout_and_resize();
@@ -740,7 +774,7 @@ impl App {
                 let _ = DeleteObject(HGDIOBJ(h.0));
             }
             let _ = DeleteObject(HGDIOBJ(self.name_font().0));
-            let _ = DeleteObject(HGDIOBJ(self.pill_font().0));
+            let _ = DeleteObject(HGDIOBJ(self.value_font().0));
             msg.wParam.0 as i32
         }
     }
@@ -835,6 +869,9 @@ impl App {
             let Ok(m_poll) = CreatePopupMenu() else {
                 return;
             };
+            let Ok(m_style) = CreatePopupMenu() else {
+                return;
+            };
 
             let cfg = self.settings.lock().unwrap().clone();
             let live = self.live_devices();
@@ -876,6 +913,19 @@ impl App {
                 MF_BYCOMMAND.0,
             );
             append_popup(m_display, m_font, w!("字号"));
+
+            // 形态：文字（状态点 + 设备名 + 电量）/ 图标（电池字形 + 电量）
+            let glyph_now = cfg.glyph_style();
+            append_item(m_style, MID_STYLE_TEXT, w!("名称 + 电量"), !glyph_now);
+            append_item(m_style, MID_STYLE_GLYPH, w!("电池图标"), glyph_now);
+            let _ = CheckMenuRadioItem(
+                m_style,
+                MID_STYLE_TEXT as u32,
+                MID_STYLE_GLYPH as u32,
+                if glyph_now { MID_STYLE_GLYPH } else { MID_STYLE_TEXT } as u32,
+                MF_BYCOMMAND.0,
+            );
+            append_popup(m_display, m_style, w!("形态"));
 
             append_popup(root, m_display, w!("显示"));
 
@@ -1051,6 +1101,27 @@ impl App {
                 self.mark_dirty();
                 self.layout_and_resize();
             }
+            MID_STYLE_TEXT | MID_STYLE_GLYPH => {
+                let want = if id == MID_STYLE_GLYPH {
+                    crate::settings::STYLE_GLYPH
+                } else {
+                    crate::settings::STYLE_TEXT
+                };
+                {
+                    let mut cfg = self.settings.lock().unwrap();
+                    if cfg.strip_style != want {
+                        cfg.strip_style = want.into();
+                        cfg.save();
+                    }
+                }
+                self.hide_tip();
+                // 形态改变 → 条宽与内容全变：立即重排并重绘，不等下一个 tick。
+                self.mark_dirty();
+                self.layout_and_resize();
+                unsafe {
+                    let _ = InvalidateRect(self.hwnd(), None, false);
+                }
+            }
             MID_INT10 | MID_INT30 | MID_INT60 | MID_INT300 => {
                 let v = if id == MID_INT10 {
                     10
@@ -1170,14 +1241,92 @@ impl App {
     }
 
     fn apply_color_key(&self) {
+        // 色键 = 采样到的条背后底色（不是写死的品红）：这样背景被抠掉的同时，
+        // 抗锯齿边缘混合的也正是任务栏底色 —— 文字直接"长"在任务栏上。
+        let key = self.theme_key.load(Ordering::Relaxed);
         unsafe {
             let _ = SetLayeredWindowAttributes(
                 self.hwnd(),
-                COLORREF(theme::CHROMA),
+                COLORREF(key),
                 255,
                 LAYERED_WINDOW_ATTRIBUTES_FLAGS(LWA_COLORKEY.0),
             );
         }
+    }
+
+    /// 条背后的底色 —— 屏幕上**实际显示出来**的那个颜色。
+    ///
+    /// 用屏幕 DC 取条窗口**外侧**的像素：
+    /// - 任务栏是 Direct2D/DWM 画的，它自己的 GDI DC 内容并不可靠（实测读到纯白），
+    ///   拿它当色键会让明暗判断和抗锯齿边缘全错；
+    /// - `GetDC(NULL)` 读到的是屏幕上的合成结果，半透明任务栏 + 壁纸都算进去了。
+    /// 取样点必须落在我们自己窗口外面，否则读到的是条上一轮画的内容。
+    /// 优先取右侧那 6px 的任务栏留白（GAP_TRAY，一定是干净底色），再退到左侧。
+    fn sample_backdrop(&self) -> Option<theme::Rgb> {
+        let hwnd = self.hwnd();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        let (cy, right, left) = unsafe {
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return None;
+            }
+            (rect.top + (rect.bottom - rect.top) / 2, rect.right, rect.left)
+        };
+        if right - left <= 1 || rect.bottom - rect.top <= 1 {
+            return None;
+        }
+        unsafe {
+            let dc = GetDC(HWND::default());
+            let collect = |offsets: &[i32], base: i32| -> Vec<theme::Rgb> {
+                let mut out = Vec::with_capacity(offsets.len());
+                for d in offsets {
+                    let c = GetPixel(dc, base + d, cy);
+                    if c.0 != theme::CLR_INVALID_COLOR {
+                        out.push(c.0);
+                    }
+                }
+                out
+            };
+            // 右侧在 GAP_TRAY 之内：一定是任务栏底色，不会撞上托盘或图标。
+            let mut got = collect(&[2, 3, 4, 5], right);
+            if got.len() < 3 {
+                got = collect(&[-2, -4, -6, -10], left);
+            }
+            ReleaseDC(HWND::default(), dc);
+            if got.len() < 3 {
+                return None;
+            }
+            got.sort_by_key(|c| theme::luminance(*c));
+            Some(got[got.len() / 2])
+        }
+    }
+
+    /// 重新采样色键并按需重绘。任务栏换主题/换壁纸/明暗切换后 1 秒内跟上。
+    fn refresh_theme(&self) {
+        // 采样不到就**保持上一次的色键**：来回跳回兜底色会让条每隔一秒重绘一次。
+        let Some(sampled) = self.sample_backdrop() else {
+            return;
+        };
+        let cur = self.theme_key.load(Ordering::Relaxed);
+        // 合成器给的像素值有 ±1 抖动，差一点点就重绘会让条每秒闪一次。
+        if theme::key_stable(cur, sampled) {
+            return;
+        }
+        if self.theme_key.swap(sampled, Ordering::Relaxed) != sampled {
+            // 明暗文字、状态色都由它推导，所以这行日志能解释"为什么字变成深色了"。
+            crate::dblog::log(&format!("theme: taskbar backdrop -> #{sampled:06X}"));
+            self.apply_color_key();
+            unsafe {
+                let _ = InvalidateRect(self.hwnd(), None, false);
+            }
+        }
+    }
+
+    /// 条背后的底色（色键色），每次绘制时由此推导整套配色。
+    fn theme(&self) -> theme::Theme {
+        theme::Theme::from_key(self.theme_key.load(Ordering::Relaxed))
     }
 
     /// Legacy compatibility hook (the old `topmost` setting / menu entry is
@@ -1427,6 +1576,26 @@ impl App {
         }
     }
 
+    /// 销毁悬停提示（条被 Explorer 拆掉 / 正常退出时用），防止它留在屏幕上。
+    fn destroy_tip(&self) {
+        let t = self.tip_hwnd.swap(0, Ordering::Relaxed);
+        if t != 0 {
+            unsafe {
+                let _ = DestroyWindow(HWND(t as _));
+            }
+        }
+    }
+
+    /// 收掉悬停提示（不改 hover 状态：目标切换由 on_strip_hover 决定）。
+    fn hide_tip(&self) {
+        let t = self.tip_hwnd.load(Ordering::Relaxed);
+        if t != 0 {
+            unsafe {
+                let _ = ShowWindow(HWND(t as _), SW_HIDE);
+            }
+        }
+    }
+
     /// Release everything the app owns on normal exit (raw/helper sink,
     /// overflow panel, poll channel, HID watcher). Idempotent: WM_DESTROY
     /// runs it and the post-loop cleanup in run() may run it again.
@@ -1439,6 +1608,7 @@ impl App {
             }
         }
         self.destroy_panel();
+        self.destroy_tip();
         *self.hid_watch.lock().unwrap() = None;
         *self.refresh_tx.lock().unwrap() = None;
     }
@@ -1476,6 +1646,8 @@ impl App {
             );
             if !visible {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                // 条藏了，贴在它上方的悬停提示不能留在屏幕上。
+                self.hide_tip();
             }
         }
     }
@@ -1533,32 +1705,34 @@ impl App {
             let mut all = self.visible_devices();
             // 别名只在显示层生效：条与溢出面板用别名；菜单/托盘提示/低电量
             // 提醒读原始快照，保持系统原名（spec §4）。
-            {
+            let glyph = {
                 let cfg = self.settings.lock().unwrap();
                 cfg.apply_display_names(&mut all);
-            }
+                cfg.glyph_style()
+            };
             // 工作区读失败时 max_strip_width() 会是 0，.min(0) 会做出 0 像素宽的窗口；
             // 至少留一个最小条宽。
             let max_w = max_strip_width().max(m.st(MIN_STRIP_WIDTH));
+            let dev_gap = if glyph { GLYPH_DEV_GAP } else { DEV_GAP };
             let mut chosen: Vec<Device> = Vec::new();
             let mut w = 0i32;
             let mut overflow = 0usize;
             for (i, d) in all.iter().enumerate() {
-                let oldn = SelectObject(dc, HGDIOBJ(self.name_font().0));
-                let (tw, _) = text_size(dc, &d.name);
-                let _ = SelectObject(dc, oldn);
-                let oldp = SelectObject(dc, HGDIOBJ(self.pill_font().0));
-                let (pw, _) = text_size(dc, &pill_text(&d));
+                let oldp = SelectObject(dc, HGDIOBJ(self.value_font().0));
+                let (vw, _) = text_size(dc, &value_text(d));
                 let _ = SelectObject(dc, oldp);
-                let item_w = if i == 0 { 0 } else { m.st(DEV_GAP) }
-                    + m.st(DOT)
-                    + m.st(DOT_GAP)
-                    + tw
-                    + m.st(NAME_PILL_GAP)
-                    + pw
-                    + m.st(PILL_PAD) * 2;
+                // 图标形态不量设备名 —— 条上根本不画它（只在悬停提示里出现）。
+                let body = if glyph {
+                    m.st(GLYPH_W) + m.st(GLYPH_GAP) + vw
+                } else {
+                    let oldn = SelectObject(dc, HGDIOBJ(self.name_font().0));
+                    let (tw, _) = text_size(dc, &d.name);
+                    let _ = SelectObject(dc, oldn);
+                    m.st(DOT) + m.st(DOT_GAP) + tw + m.st(NAME_GAP) + vw
+                };
+                let item_w = if i == 0 { 0 } else { m.st(dev_gap) } + body;
                 let more_after = all.len() - i > 1;
-                // Reserve room for the "+n" pill whenever something might be cut.
+                // Reserve room for the "+n" label whenever something might be cut.
                 let reserve = if more_after {
                     m.st(OVERFLOW_PILL_MIN)
                 } else {
@@ -1572,7 +1746,7 @@ impl App {
                 chosen.push(d.clone());
             }
             if overflow > 0 {
-                w += m.st(DEV_GAP) + m.st(OVERFLOW_PILL_MIN);
+                w += m.st(dev_gap) + m.st(OVERFLOW_PILL_MIN);
             }
             let _ = ReleaseDC(HWND::default(), dc);
             StripLayout {
@@ -1617,112 +1791,161 @@ impl App {
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
+            let w = rc.right.max(1);
+            let h = rc.bottom.max(1);
 
+            // 32bpp top-down DIB：同一块内存既给 GDI 画抗锯齿文字，也让我们直接
+            // 写像素画抗锯齿图形（GDI 的 Ellipse / RoundRect 都是硬边的）。
             let md = CreateCompatibleDC(hdc);
-            let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-            let oldbmp = SelectObject(md, HGDIOBJ(bmp.0));
+            let mut bi = BITMAPINFOHEADER::default();
+            bi.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.biWidth = w;
+            bi.biHeight = -h; // top-down
+            bi.biPlanes = 1;
+            bi.biBitCount = 32;
+            bi.biCompression = BI_RGB.0;
+            let bmi = BITMAPINFO {
+                bmiHeader: bi,
+                bmiColors: [std::mem::zeroed()],
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let dib = match CreateDIBSection(md, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = DeleteDC(md);
+                    let _ = EndPaint(hwnd, &ps);
+                    return;
+                }
+            };
+            let oldbmp = SelectObject(md, HGDIOBJ(dib.0));
 
-            let theme = theme::detect();
-
-            let bg = CreateSolidBrush(COLORREF(theme::CHROMA));
-            let _ = FillRect(md, &rc, bg);
-            let _ = DeleteObject(HGDIOBJ(bg.0));
+            let theme = self.theme();
+            let key = theme.key;
+            let mut cv = Canvas::new(bits as *mut u8, w, h);
+            cv.clear(key);
+            // 透明背景 + BkColor = 色键色：就算实现用 BkColor 合成抗锯齿边缘，
+            // 混合对象也仍然是任务栏底色。
+            let _ = SetBkMode(md, TRANSPARENT);
+            let _ = SetBkColor(md, COLORREF(key));
 
             let layout = self.cached_layout();
             let devices = &layout.devices;
-            let low_alert = self.settings.lock().unwrap().low_battery_alert;
-            let cy = (rc.bottom - rc.top) / 2;
+            let (low_alert, glyph) = {
+                let cfg = self.settings.lock().unwrap();
+                (cfg.low_battery_alert, cfg.glyph_style())
+            };
+            let dev_gap = if glyph { GLYPH_DEV_GAP } else { DEV_GAP };
+            let cy = h / 2;
             let m = self.metrics();
             // 每次重画都先清掉上一条的 "+n" 热区：否则溢出消失后旧热区仍在，
             // 点到条上会莫名其妙弹出设备面板（而不是"立即刷新"）。
             *self.overflow_x.lock().unwrap() = (0, 0);
+            let mut cells: Vec<(i32, i32)> = Vec::new();
+            let mut cx = m.st(MARGIN_X);
 
             if devices.is_empty() {
                 let old = SelectObject(md, HGDIOBJ(self.name_font().0));
                 let (_, th) = text_size(md, "暂无设备");
-                draw_text_halo(
-                    md,
-                    m.st(MARGIN_X),
-                    cy - th / 2,
-                    "暂无设备",
-                    theme.fg,
-                    theme.fg_outline,
-                );
+                draw_text_soft(md, cx, cy - th / 2, "暂无设备", theme.fg_dim, theme.shadow);
                 let _ = SelectObject(md, old);
-            } else {
-                let mut cx = m.st(MARGIN_X);
+            } else if glyph {
+                // 形态「图标」：迷你电池字形 + 电量。设备名不占条宽，走悬停提示。
+                let gw = m.st(GLYPH_W);
+                let gh = m.st(GLYPH_H);
                 for (i, d) in devices.iter().enumerate() {
-                    cx += if i == 0 { 0 } else { m.st(DEV_GAP) };
-
-                    let dcol = if !d.connected {
-                        theme.dot_off
-                    } else if d.battery.map(|b| b <= low_alert).unwrap_or(false) {
-                        theme.dot_low
+                    cx += if i == 0 { 0 } else { m.st(dev_gap) };
+                    let cell_left = cx;
+                    let shell = theme.accent(d.connected, d.battery, low_alert);
+                    let fill = if d.connected {
+                        d.battery.map(|v| (theme.state(true, Some(v), low_alert), v))
                     } else {
-                        theme.dot_ok
+                        None
                     };
+                    // 字形只是细描边，壁纸透出来的花底上容易丢：先垫一层软阴影。
+                    battery_glyph(
+                        &mut cv,
+                        cx + 1,
+                        cy - gh / 2 + 1,
+                        gw,
+                        gh,
+                        theme.shadow,
+                        None,
+                    );
+                    battery_glyph(&mut cv, cx, cy - gh / 2, gw, gh, shell, fill);
+                    cx += gw + m.st(GLYPH_GAP);
+
+                    let vtext = value_text(d);
+                    let vcol = theme.accent(d.connected, d.battery, low_alert);
+                    let old = SelectObject(md, HGDIOBJ(self.value_font().0));
+                    let (vw, vh) = text_size(md, &vtext);
+                    draw_text_soft(md, cx, cy - vh / 2, &vtext, vcol, theme.shadow);
+                    let _ = SelectObject(md, old);
+                    cx += vw;
+                    cells.push((cell_left, cx));
+                }
+            } else {
+                // 形态「文字」：状态点 + 设备名 + 电量。没有容器、没有描边 ——
+                // 对比度交给任务栏明暗采样（theme()），描边只会把字糊掉。
+                for (i, d) in devices.iter().enumerate() {
+                    cx += if i == 0 { 0 } else { m.st(dev_gap) };
+
                     let dot = m.st(DOT);
-                    draw_status_dot(md, cx, cy, dot, dcol);
+                    let dcol = theme.state(d.connected, d.battery, low_alert);
+                    // 圆心落在像素中心线（y+0.5）上，圆的上下顶点才是实的
+                    cv.disc(
+                        cx as f32 + dot as f32 / 2.0,
+                        cy as f32 + 0.5,
+                        dot as f32 / 2.0,
+                        dcol,
+                    );
                     cx += dot + m.st(DOT_GAP);
 
+                    let name_col = if d.connected { theme.fg } else { theme.fg_dim };
                     let old = SelectObject(md, HGDIOBJ(self.name_font().0));
                     let (tw, th) = text_size(md, &d.name);
-                    draw_text_halo(md, cx, cy - th / 2, &d.name, theme.fg, theme.fg_outline);
+                    draw_text_soft(md, cx, cy - th / 2, &d.name, name_col, theme.shadow);
                     let _ = SelectObject(md, old);
-                    cx += tw + m.st(NAME_PILL_GAP);
+                    cx += tw + m.st(NAME_GAP);
 
-                    let (pcolor, pfg) = match d.battery {
-                        Some(v) if v <= low_alert => (theme.pill_low, rgb(255, 255, 255)),
-                        Some(v) if v <= 50 => (theme.pill_mid, rgb(255, 255, 255)),
-                        Some(_) => (theme.pill_ok, rgb(255, 255, 255)),
-                        None => (theme.pill_off_bg, theme.pill_off_fg),
+                    let vtext = value_text(d);
+                    let vcol = match d.battery {
+                        None => theme.fg_dim,
+                        Some(v) if v <= low_alert => theme.state_low,
+                        Some(_) => theme.fg,
                     };
-                    let ptext = pill_text(&d);
-                    let old2 = SelectObject(md, HGDIOBJ(self.pill_font().0));
-                    let (pw, ph) = text_size(md, &ptext);
-                    let pad = m.st(PILL_PAD);
-                    let pbr = CreateSolidBrush(COLORREF(pcolor));
-                    let prect = RECT {
-                        left: cx,
-                        top: cy - ph / 2 - m.st(2),
-                        right: cx + pw + pad * 2,
-                        bottom: cy + ph / 2 + m.st(2),
-                    };
-                    let _ = FillRect(md, &prect, pbr);
-                    let _ = DeleteObject(HGDIOBJ(pbr.0));
-                    draw_text_halo(md, cx + pad, cy - ph / 2, &ptext, pfg, theme.fg_outline);
+                    let old2 = SelectObject(md, HGDIOBJ(self.value_font().0));
+                    let (vw, vh) = text_size(md, &vtext);
+                    draw_text_soft(md, cx, cy - vh / 2, &vtext, vcol, theme.shadow);
                     let _ = SelectObject(md, old2);
-                    cx += pw + pad * 2;
+                    cx += vw;
                 }
+            }
 
-                // "+n" pill: remaining devices that did not fit. Clicking it
-                // opens the full-device popup panel.
-                if layout.overflow > 0 {
-                    cx += m.st(DEV_GAP);
-                    let text = format!("+{}", layout.overflow);
-                    let old3 = SelectObject(md, HGDIOBJ(self.pill_font().0));
-                    let (pw, ph) = text_size(md, &text);
-                    let pad = m.st(PILL_PAD);
-                    let pill_w = pw + pad * 2;
-                    let pbr = CreateSolidBrush(COLORREF(theme.pill_off_bg));
-                    let prect = RECT {
-                        left: cx,
-                        top: cy - ph / 2 - m.st(2),
-                        right: cx + pill_w,
-                        bottom: cy + ph / 2 + m.st(2),
-                    };
-                    let _ = FillRect(md, &prect, pbr);
-                    let _ = DeleteObject(HGDIOBJ(pbr.0));
-                    draw_text_halo(
-                        md,
-                        cx + pad,
-                        cy - ph / 2,
-                        &text,
-                        rgb(255, 255, 255),
-                        theme.fg_outline,
-                    );
-                    let _ = SelectObject(md, old3);
-                    *self.overflow_x.lock().unwrap() = (cx, cx + pill_w);
+            // "+n"：装不下的设备数（不再是灰色胶囊，只是一行半粗文字）。
+            // 点它弹出完整设备面板。
+            if !devices.is_empty() && layout.overflow > 0 {
+                cx += m.st(dev_gap);
+                let text = format!("+{}", layout.overflow);
+                let old3 = SelectObject(md, HGDIOBJ(self.value_font().0));
+                let (tw, th) = text_size(md, &text);
+                draw_text_soft(md, cx, cy - th / 2, &text, theme.fg, theme.shadow);
+                let _ = SelectObject(md, old3);
+                *self.overflow_x.lock().unwrap() = (cx - 2, cx + tw + 3);
+            }
+            *self.cells.lock().unwrap() = cells;
+
+            // 重绘**不能**把悬停提示吞掉（数据一刷新就重绘，提示会一闪就没）。
+            // 这里按重绘后的热区重新对齐一次：还对得上就刷新文本/位置，
+            // 索引已经失效（设备被裁掉）才收掉。
+            let hover = self.hover_cell.load(Ordering::Relaxed);
+            let tip = self.tip_hwnd.load(Ordering::Relaxed);
+            if hover >= 0 && tip != 0 && IsWindowVisible(HWND(tip as _)).as_bool() {
+                match devices.get(hover as usize) {
+                    Some(d) => self.show_tip(&d.name, hover as usize),
+                    None => {
+                        self.hide_tip();
+                        self.hover_cell.store(-1, Ordering::Relaxed);
+                    }
                 }
             }
 
@@ -1738,7 +1961,7 @@ impl App {
                 ROP_CODE(0x00CC0020),
             );
             let _ = SelectObject(md, oldbmp);
-            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteObject(HGDIOBJ(dib.0));
             let _ = DeleteDC(md);
             let _ = EndPaint(hwnd, &ps);
         }
@@ -1746,6 +1969,8 @@ impl App {
 
     // ==================================================================
     fn on_timer(&self) {
+        // 任务栏底色/主题可能随时变：色键和明暗文字必须跟上（便宜，5 次 GetPixel）。
+        self.refresh_theme();
         // Cheap check first: fullscreen detection costs one foreground query.
         self.update_fullscreen_autohide();
         // Heal EVERY tick — even when the data is not dirty and even when the
@@ -1923,16 +2148,16 @@ impl App {
             let m = self.metrics();
             let dc = GetDC(HWND::default());
             let mut name_w = m.st(60);
-            let mut pill_w = m.st(40);
+            let mut val_w = m.st(40);
             for d in devices {
                 let oldn = SelectObject(dc, HGDIOBJ(self.name_font().0));
                 let (tw, _) = text_size(dc, &d.name);
                 let _ = SelectObject(dc, oldn);
-                let oldp = SelectObject(dc, HGDIOBJ(self.pill_font().0));
-                let (pw, _) = text_size(dc, &pill_text(d));
+                let oldp = SelectObject(dc, HGDIOBJ(self.value_font().0));
+                let (pw, _) = text_size(dc, &value_text(d));
                 let _ = SelectObject(dc, oldp);
                 name_w = name_w.max(tw);
-                pill_w = pill_w.max(pw + m.st(PILL_PAD) * 2);
+                val_w = val_w.max(pw);
             }
             let _ = ReleaseDC(HWND::default(), dc);
             let rows = devices.len() as i32;
@@ -1954,7 +2179,7 @@ impl App {
                     + m.st(DOT_GAP)
                     + name_w
                     + m.st(PANEL_GAP_X)
-                    + pill_w,
+                    + val_w,
                 h,
             )
         }
@@ -1967,24 +2192,38 @@ impl App {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
 
+            let w = rc.right.max(1);
+            let h = rc.bottom.max(1);
+            // 32bpp top-down DIB：与条同一套画法（几何用 Canvas 抗锯齿，文字用 GDI）。
             let md = CreateCompatibleDC(hdc);
-            let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-            let oldbmp = SelectObject(md, HGDIOBJ(bmp.0));
-            let theme = theme::detect();
-
-            // chroma fill, then a solid dark card on top
-            let chroma = CreateSolidBrush(COLORREF(theme::CHROMA));
-            let _ = FillRect(md, &rc, chroma);
-            let _ = DeleteObject(HGDIOBJ(chroma.0));
-            let card = RECT {
-                left: 0,
-                top: 0,
-                right: rc.right,
-                bottom: rc.bottom,
+            let mut bi = BITMAPINFOHEADER::default();
+            bi.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.biWidth = w;
+            bi.biHeight = -h; // top-down
+            bi.biPlanes = 1;
+            bi.biBitCount = 32;
+            bi.biCompression = BI_RGB.0;
+            let bmi = BITMAPINFO {
+                bmiHeader: bi,
+                bmiColors: [std::mem::zeroed()],
             };
-            let card_br = CreateSolidBrush(COLORREF(rgb(0x20, 0x22, 0x28)));
-            let _ = FillRect(md, &card, card_br);
-            let _ = DeleteObject(HGDIOBJ(card_br.0));
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let dib = match CreateDIBSection(md, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = DeleteDC(md);
+                    let _ = EndPaint(hwnd, &ps);
+                    return;
+                }
+            };
+            let oldbmp = SelectObject(md, HGDIOBJ(dib.0));
+            // 面板是一张不透明卡片：文字与圆点都坐在 CARD 上，抗锯齿边缘混合的
+            // 就是卡片色，所以同样不需要描边（色键因此永远匹配不到任何像素）。
+            let theme = theme::Theme::from_key(theme::CARD);
+            let mut cv = Canvas::new(bits as *mut u8, w, h);
+            cv.clear(theme::CARD);
+            let _ = SetBkMode(md, TRANSPARENT);
+            let _ = SetBkColor(md, COLORREF(theme::CARD));
 
             let low_alert = self.settings.lock().unwrap().low_battery_alert;
             let devices = self.panel_devices();
@@ -1992,48 +2231,33 @@ impl App {
             for (i, d) in devices.iter().enumerate() {
                 let y = m.st(PANEL_PAD) + i as i32 * m.st(PANEL_ROW_H);
                 let cy = y + m.st(PANEL_ROW_H) / 2;
-                let dcol = if !d.connected {
-                    theme.dot_off
-                } else if d.battery.map(|b| b <= low_alert).unwrap_or(false) {
-                    theme.dot_low
-                } else {
-                    theme.dot_ok
-                };
                 let dot = m.st(DOT);
-                draw_status_dot(md, m.st(MARGIN_X), cy, dot, dcol);
-
-                let old = SelectObject(md, HGDIOBJ(self.name_font().0));
-                draw_text_halo(
-                    md,
-                    m.st(MARGIN_X) + dot + m.st(DOT_GAP),
-                    cy - text_size(md, &d.name).1 / 2,
-                    &d.name,
-                    theme.fg,
-                    theme.fg_outline,
+                let dcol = theme.state(d.connected, d.battery, low_alert);
+                cv.disc(
+                    m.st(MARGIN_X) as f32 + dot as f32 / 2.0,
+                    cy as f32 + 0.5,
+                    dot as f32 / 2.0,
+                    dcol,
                 );
+
+                let name_col = if d.connected { theme.fg } else { theme.fg_dim };
+                let nx = m.st(MARGIN_X) + dot + m.st(DOT_GAP);
+                let old = SelectObject(md, HGDIOBJ(self.name_font().0));
+                let (_, th) = text_size(md, &d.name);
+                draw_text(md, nx, cy - th / 2, &d.name, name_col);
                 let _ = SelectObject(md, old);
 
-                let ptext = pill_text(d);
-                let (pcolor, pfg) = match d.battery {
-                    Some(v) if v <= low_alert => (theme.pill_low, rgb(255, 255, 255)),
-                    Some(v) if v <= 50 => (theme.pill_mid, rgb(255, 255, 255)),
-                    Some(_) => (theme.pill_ok, rgb(255, 255, 255)),
-                    None => (theme.pill_off_bg, theme.pill_off_fg),
+                // 电量不再装在色块里：右对齐的半粗数字，只有异常才上色。
+                let ptext = value_text(d);
+                let pcol = match d.battery {
+                    None => theme.fg_dim,
+                    Some(v) if v <= low_alert => theme.state_low,
+                    Some(_) => theme.fg,
                 };
-                let old2 = SelectObject(md, HGDIOBJ(self.pill_font().0));
+                let old2 = SelectObject(md, HGDIOBJ(self.value_font().0));
                 let (pw, ph) = text_size(md, &ptext);
-                let pad = m.st(PILL_PAD);
-                let px = rc.right - m.st(MARGIN_X) * 2 - pw - pad * 2;
-                let pbr = CreateSolidBrush(COLORREF(pcolor));
-                let prect = RECT {
-                    left: px,
-                    top: cy - ph / 2 - m.st(2),
-                    right: px + pw + pad * 2,
-                    bottom: cy + ph / 2 + m.st(2),
-                };
-                let _ = FillRect(md, &prect, pbr);
-                let _ = DeleteObject(HGDIOBJ(pbr.0));
-                draw_text_halo(md, px + pad, cy - ph / 2, &ptext, pfg, theme.fg_outline);
+                let px = w - m.st(MARGIN_X) - pw;
+                draw_text(md, px, cy - ph / 2, &ptext, pcol);
                 let _ = SelectObject(md, old2);
             }
 
@@ -2049,7 +2273,7 @@ impl App {
                 ROP_CODE(0x00CC0020),
             );
             let _ = SelectObject(md, oldbmp);
-            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteObject(HGDIOBJ(dib.0));
             let _ = DeleteDC(md);
             let _ = EndPaint(hwnd, &ps);
         }
@@ -2074,6 +2298,258 @@ impl App {
             }
             WM_DESTROY => {
                 self.panel_hwnd.store(0, Ordering::Relaxed);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    // ============================================ hover tooltip (glyph style)
+    /// 形态=图标 时设备名不在条上，靠悬停提示补上。这里只记录鼠标压在哪个热区：
+    /// 目标变了才收提示、重开计时（400ms），鼠标连续扫过多个设备不会连闪。
+    fn on_strip_hover(&self, x: i32, _y: i32) {
+        let hit = {
+            let cells = self.cells.lock().unwrap();
+            cells
+                .iter()
+                .position(|(l, r)| x >= *l && x < *r)
+                .map(|i| i as i32)
+                .unwrap_or(-1)
+        };
+        if self.hover_cell.swap(hit, Ordering::Relaxed) == hit {
+            return;
+        }
+        self.hide_tip();
+        unsafe {
+            let hwnd = self.hwnd();
+            let _ = KillTimer(hwnd, TIP_TIMER);
+            if hit >= 0 {
+                let _ = SetTimer(hwnd, TIP_TIMER, TIP_DELAY_MS, None);
+            }
+        }
+    }
+
+    /// TIP_TIMER 到点：显示当前悬停设备的名字。
+    fn show_tip_for_hover(&self) {
+        let idx = self.hover_cell.load(Ordering::Relaxed);
+        if idx < 0 {
+            return;
+        }
+        let name = self
+            .cached_layout()
+            .devices
+            .get(idx as usize)
+            .map(|d| d.name.clone());
+        if let Some(name) = name {
+            self.show_tip(&name, idx as usize);
+        }
+    }
+
+    /// 把提示框放到指定热区正上方（贴边时改放到条下方，并夹回工作区）。
+    fn show_tip(&self, text: &str, cell: usize) {
+        let tip = self.ensure_tip();
+        if tip.0.is_null() {
+            return;
+        }
+        let cell_x = {
+            let cells = self.cells.lock().unwrap();
+            match cells.get(cell) {
+                Some(&(left, _)) => left,
+                None => return,
+            }
+        };
+        let m = self.metrics();
+        let (tw, th) = unsafe {
+            let dc = GetDC(HWND::default());
+            let md = CreateCompatibleDC(dc);
+            let old = SelectObject(md, HGDIOBJ(self.name_font().0));
+            let sz = text_size(md, text);
+            let _ = SelectObject(md, old);
+            let _ = DeleteDC(md);
+            let _ = ReleaseDC(HWND::default(), dc);
+            sz
+        };
+        let w = tw + m.st(20);
+        let h = th + m.st(14);
+        unsafe {
+            let mut pt = POINT {
+                x: cell_x,
+                y: 0,
+            };
+            let _ = ClientToScreen(self.hwnd(), &mut pt);
+            let mut strip = RECT::default();
+            let _ = GetWindowRect(self.hwnd(), &mut strip);
+            let mut wa = RECT::default();
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut wa as *mut _ as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            let mut y = strip.top - h - m.st(6);
+            if y < wa.top {
+                y = (strip.bottom + m.st(6)).max(wa.top).min(wa.bottom - h - 4);
+            }
+            let mut x = pt.x - m.st(4);
+            if x + w > wa.right {
+                x = wa.right - w - 4;
+            }
+            if x < wa.left {
+                x = wa.left + 4;
+            }
+            *self.tip_text.lock().unwrap() = text.to_string();
+            let _ = SetWindowPos(
+                tip,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0),
+            );
+            let _ = InvalidateRect(tip, None, false);
+            let _ = ShowWindow(tip, SW_SHOWNA);
+        }
+    }
+
+    /// 创建（并缓存）悬停提示窗口：置顶、不激活、抠色的小 popup。
+    fn ensure_tip(&self) -> HWND {
+        let existing = self.tip_hwnd.load(Ordering::Relaxed);
+        if existing != 0 {
+            return HWND(existing as _);
+        }
+        unsafe {
+            let class_name = w!("BtBatteryBarTip");
+            let hinst = HINSTANCE(GetModuleHandleW(PCWSTR::null()).unwrap().0);
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: WNDCLASS_STYLES(0),
+                lpfnWndProc: Some(tip_wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+                hIcon: HICON::default(),
+                hIconSm: HICON::default(),
+                hbrBackground: HBRUSH::default(),
+                lpszMenuName: PCWSTR::null(),
+                lpszClassName: class_name,
+            };
+            let _ = RegisterClassExW(&wc);
+            let ex = WINDOW_EX_STYLE(
+                WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0,
+            );
+            match CreateWindowExW(
+                ex,
+                class_name,
+                w!("BtBatteryBarTip"),
+                WS_POPUP,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                1,
+                1,
+                HWND::default(),
+                HMENU::default(),
+                hinst,
+                None,
+            ) {
+                Ok(h) => {
+                    self.tip_hwnd.store(h.0 as i64, Ordering::Relaxed);
+                    let _ = SetLayeredWindowAttributes(
+                        h,
+                        COLORREF(theme::CHROMA),
+                        255,
+                        LAYERED_WINDOW_ATTRIBUTES_FLAGS(LWA_COLORKEY.0),
+                    );
+                    h
+                }
+                Err(_) => HWND::default(),
+            }
+        }
+    }
+
+    fn paint_tip(&self, hwnd: HWND) {
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            if rc.right <= 0 || rc.bottom <= 0 {
+                let _ = EndPaint(hwnd, &ps);
+                return;
+            }
+            let md = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+            let old = SelectObject(md, HGDIOBJ(bmp.0));
+
+            // 色键 = 品红：卡片以外的部分被抠掉，于是提示框是"圆角浮在任意背景上"。
+            let bg = CreateSolidBrush(COLORREF(theme::CHROMA));
+            let _ = FillRect(md, &rc, bg);
+            let _ = DeleteObject(HGDIOBJ(bg.0));
+
+            // 圆角卡片用 GDI RoundRect（硬边）：这里底下是任意背景，若像条那样
+            // 做抗锯齿，边缘会和品红混出一圈紫边。
+            let m = self.metrics();
+            let r = m.st(4).max(2);
+            let card = CreateSolidBrush(COLORREF(theme::CARD));
+            let pen = CreatePen(PS_SOLID, 1, COLORREF(theme::CARD));
+            let oldbr = SelectObject(md, HGDIOBJ(card.0));
+            let oldpen = SelectObject(md, HGDIOBJ(pen.0));
+            let _ = RoundRect(md, 1, 1, rc.right - 1, rc.bottom - 1, r, r);
+            let _ = SelectObject(md, oldpen);
+            let _ = SelectObject(md, oldbr);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+            let _ = DeleteObject(HGDIOBJ(card.0));
+
+            // 文字直接坐在不透明卡片上：抗锯齿边缘混合的就是卡片色，不需要描边。
+            let theme = theme::Theme::from_key(theme::CARD);
+            let _ = SetBkMode(md, TRANSPARENT);
+            let _ = SetBkColor(md, COLORREF(theme::CARD));
+            let text = self.tip_text.lock().unwrap().clone();
+            let old2 = SelectObject(md, HGDIOBJ(self.name_font().0));
+            let (tw, th) = text_size(md, &text);
+            draw_text(
+                md,
+                (rc.right - tw) / 2,
+                (rc.bottom - th) / 2,
+                &text,
+                theme.fg,
+            );
+            let _ = SelectObject(md, old2);
+
+            let _ = BitBlt(
+                hdc,
+                0,
+                0,
+                rc.right,
+                rc.bottom,
+                md,
+                0,
+                0,
+                ROP_CODE(0x00CC0020),
+            );
+            let _ = SelectObject(md, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(md);
+            let _ = EndPaint(hwnd, &ps);
+        }
+    }
+
+    unsafe fn handle_tip_message(
+        &self,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_PAINT => {
+                self.paint_tip(hwnd);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_DESTROY => {
+                self.tip_hwnd.store(0, Ordering::Relaxed);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2108,6 +2584,11 @@ impl App {
                         let _ = KillTimer(hwnd, DEVICE_TIMER);
                     }
                     self.request_refresh();
+                } else if wparam.0 == TIP_TIMER {
+                    unsafe {
+                        let _ = KillTimer(hwnd, TIP_TIMER);
+                    }
+                    self.show_tip_for_hover();
                 } else {
                     self.on_timer();
                 }
@@ -2173,7 +2654,14 @@ impl App {
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
+                self.hide_tip();
                 self.show_menu();
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                self.on_strip_hover(x, y);
                 LRESULT(0)
             }
             WM_COMMAND => {
@@ -2232,6 +2720,7 @@ impl App {
                     // The overflow panel is an independent topmost popup:
                     // destroy it or it lingers on screen forever.
                     self.destroy_panel();
+        self.destroy_tip();
                     self.hwnd.store(0, Ordering::Relaxed);
                     // Raw-input sink (helper), poll thread and HID watcher
                     // are all independent of this window — keep them running.
@@ -2411,6 +2900,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         if panel != 0 && panel == hwnd.0 as i64 {
             return app.handle_panel_message(hwnd, msg, wparam, lparam);
         }
+        let tip = app.tip_hwnd.load(Ordering::Relaxed);
+        if tip != 0 && tip == hwnd.0 as i64 {
+            return app.handle_tip_message(hwnd, msg, wparam, lparam);
+        }
         if app.hwnd().0 == hwnd.0 {
             return app.handle_message(hwnd, msg, wparam, lparam);
         }
@@ -2434,6 +2927,21 @@ unsafe extern "system" fn panel_wndproc(
         && app.panel_hwnd.load(Ordering::Relaxed) == hwnd.0 as i64
     {
         return app.handle_panel_message(hwnd, msg, wparam, lparam);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Hover tooltip procedure: paint only — the tip never takes focus or input.
+unsafe extern "system" fn tip_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if let Some(app) = APP.get()
+        && app.tip_hwnd.load(Ordering::Relaxed) == hwnd.0 as i64
+    {
+        return app.handle_tip_message(hwnd, msg, wparam, lparam);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -2742,31 +3250,42 @@ fn create_font(height: i32, weight: i32) -> HFONT {
             1, // DEFAULT_CHARSET
             0, // OUT_DEFAULT_PRECIS
             0, // CLIP_DEFAULT_PRECIS
-            3, // NONANTIALIASED_QUALITY — avoids magenta fringes with color-key
+            // 灰度抗锯齿。色键色已经改成任务栏底色，边缘与任务栏底色混合，
+            // 不会再有品红毛边 —— 从前的 NONANTIALIASED(硬边) + 8 向描边
+            // 才是"字糊"的真正来源。
+            4, // ANTIALIASED_QUALITY
             0, // DEFAULT_PITCH
             w!("Segoe UI"),
         )
     }
 }
 
-/// 状态圆点：README 承诺的是"圆点"，所以这里画真正的圆（椭圆填充），不是方块。
-fn draw_status_dot(dc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
-    let size = size.max(2);
+/// 单次抗锯齿文字绘制，**没有描边**。对比度来自任务栏明暗采样出的 `color`。
+fn draw_text(dc: HDC, x: i32, y: i32, s: &str, color: theme::Rgb) {
+    if s.is_empty() {
+        return;
+    }
     unsafe {
-        let br = CreateSolidBrush(COLORREF(color));
-        let old = SelectObject(dc, HGDIOBJ(br.0));
-        let _ = Ellipse(dc, cx, cy - size / 2, cx + size, cy + size / 2 + 1);
-        let _ = SelectObject(dc, old);
-        let _ = DeleteObject(HGDIOBJ(br.0));
+        let wcs: Vec<u16> = s.encode_utf16().collect();
+        let _ = SetBkMode(dc, TRANSPARENT);
+        let _ = SetTextColor(dc, COLORREF(color));
+        let _ = TextOutW(dc, x, y, &wcs);
     }
 }
 
-fn draw_text_halo(dc: HDC, x: i32, y: i32, s: &str, fg: u32, outline: u32) {
+/// 条上的文字：先铺一层 1px 软阴影，再画抗锯齿文字。
+///
+/// `shade` 是 `theme::Theme::shadow` —— 已按底色预混成不透明色，所以直接画就是
+/// "对底色做 alpha 合成"的效果：干净任务栏上和底色几乎一样（隐形），壁纸透出来的
+/// 花底上则把字托起来。区别于旧版的满强度描边：文字本身是抗锯齿的，阴影只有约 44%。
+fn draw_text_soft(dc: HDC, x: i32, y: i32, s: &str, fg: theme::Rgb, shade: theme::Rgb) {
+    if s.is_empty() {
+        return;
+    }
     unsafe {
-        let mut wcs: Vec<u16> = s.encode_utf16().collect();
-        wcs.push(0);
+        let wcs: Vec<u16> = s.encode_utf16().collect();
         let _ = SetBkMode(dc, TRANSPARENT);
-        let _ = SetTextColor(dc, COLORREF(outline));
+        let _ = SetTextColor(dc, COLORREF(shade));
         for (dx, dy) in [
             (-1, -1),
             (0, -1),
@@ -2784,6 +3303,204 @@ fn draw_text_halo(dc: HDC, x: i32, y: i32, s: &str, fg: u32, outline: u32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+/// 32bpp top-down DIB 上的抗锯齿几何画笔。
+///
+/// 条是抠色窗口：底色 = 色键色 = 任务栏底色。图形边缘按覆盖度与底色混合后，
+/// 要么正好等于底色（被色键抠掉），要么就是"图形叠在任务栏上"该有的样子。
+/// 这是抠色窗口里唯一不会出毛边的抗锯齿做法。
+struct Canvas {
+    bits: *mut u8, // BGRA, top-down, stride = w * 4
+    w: i32,
+    h: i32,
+}
+
+impl Canvas {
+    fn new(bits: *mut u8, w: i32, h: i32) -> Self {
+        Self { bits, w, h }
+    }
+
+    fn clear(&mut self, color: theme::Rgb) {
+        if self.bits.is_null() || self.w <= 0 || self.h <= 0 {
+            return;
+        }
+        // theme::Rgb 是 COLORREF（低字节 = R），而 32bpp DIB 的内存序是 BGRA。
+        let r = (color & 0xFF) as u8;
+        let g = ((color >> 8) & 0xFF) as u8;
+        let b = ((color >> 16) & 0xFF) as u8;
+        for y in 0..self.h {
+            let row = self.row(y);
+            for px in row.chunks_exact_mut(4) {
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                px[3] = 0xFF;
+            }
+        }
+    }
+
+    fn row(&mut self, y: i32) -> &mut [u8] {
+        let stride = (self.w as usize) * 4;
+        unsafe { std::slice::from_raw_parts_mut(self.bits.add(y as usize * stride), stride) }
+    }
+
+    /// 把 `color` 按覆盖度 `cover`（0..=255）叠到已有像素上。
+    fn blend(&mut self, x: i32, y: i32, color: theme::Rgb, cover: u32) {
+        if self.bits.is_null() || x < 0 || y < 0 || x >= self.w || y >= self.h || cover == 0 {
+            return;
+        }
+        let cover = cover.min(255);
+        let inv = 255 - cover;
+        // 内存序 BGRA（COLORREF 是 R 在低字节，正好相反）
+        let ch = [
+            ((color >> 16) & 0xFF) as u32, // B
+            ((color >> 8) & 0xFF) as u32,  // G
+            (color & 0xFF) as u32,         // R
+        ];
+        let row = self.row(y);
+        let o = (x as usize) * 4;
+        for i in 0..3 {
+            row[o + i] = ((ch[i] * cover + (row[o + i] as u32) * inv + 127) / 255) as u8;
+        }
+        row[o + 3] = 0xFF; // 色键合成不看 alpha
+    }
+
+    /// 实心圆（状态点）。
+    fn disc(&mut self, cx: f32, cy: f32, rad: f32, color: theme::Rgb) {
+        let rad = rad.max(0.5);
+        let x0 = (cx - rad - 1.0).floor() as i32;
+        let y0 = (cy - rad - 1.0).floor() as i32;
+        let x1 = (cx + rad + 1.0).ceil() as i32;
+        let y1 = (cy + rad + 1.0).ceil() as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let fx = x as f32 + 0.5;
+                let fy = y as f32 + 0.5;
+                let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - rad;
+                self.blend(x, y, color, coverage(-d));
+            }
+        }
+    }
+
+    /// 圆角矩形：`stroke <= 0.0` 表示实心，否则画 `stroke` 像素宽（居中）的描边。
+    fn rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        stroke: f32,
+        color: theme::Rgb,
+    ) {
+        if self.bits.is_null() || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        // 描边必须落在**像素中心线**上：1px 描边若压在像素边界（整数坐标）上，
+        // 会被劈成相邻两列各 50%，看起来又虚又脏。实心则相反 —— 边界落在整数
+        // （像素边界）上才是干净的一列。
+        let (x, y) = if stroke > 0.0 {
+            (x + 0.5, y + 0.5)
+        } else {
+            (x, y)
+        };
+        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let hx = (w * 0.5 - r).max(0.0);
+        let hy = (h * 0.5 - r).max(0.0);
+        let pad = 0.5 + stroke.abs() * 0.5 + 1.0;
+        let x0 = (x - pad).floor() as i32;
+        let y0 = (y - pad).floor() as i32;
+        let x1 = (x + w + pad).ceil() as i32;
+        let y1 = (y + h + pad).ceil() as i32;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let fy = py as f32 + 0.5;
+                // IQ 的 rounded-box SDF（b = 半宽高）
+                let qx = (fx - cx).abs() - hx;
+                let qy = (fy - cy).abs() - hy;
+                let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+                    + qx.max(qy).min(0.0)
+                    - r;
+                let cover = if stroke <= 0.0 {
+                    coverage(-d)
+                } else {
+                    coverage(stroke * 0.5 - d.abs())
+                };
+                self.blend(px, py, color, cover);
+            }
+        }
+    }
+}
+
+/// 像素中心到图形边界的"内侧余量" → 覆盖度 0..=255（0.5 处正好半覆盖）。
+fn coverage(margin: f32) -> u32 {
+    let a = (margin + 0.5).clamp(0.0, 1.0);
+    (a * 255.0 + 0.5) as u32
+}
+
+/// 迷你电池字形（形态「图标」）：圆角外壳描边 + 正极端子 + 内部填充块。
+/// `fill = None` 表示空槽 —— 离线，或设备没有开放电量服务。
+fn battery_glyph(
+    cv: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    shell: theme::Rgb,
+    fill: Option<(theme::Rgb, u8)>,
+) {
+    if w < 4 || h < 4 {
+        return;
+    }
+    // 全部取整：只有宽高是整数，四条边才会同时落在像素中心线上（配合下面
+    // rounded_rect 对描边的 +0.5 对齐），1px 外壳才是一条实线而不是两列半透明。
+    let wf = (w as f32).round();
+    let hf = (h as f32).round();
+    let body = (wf * 0.84).round().max(4.0); // 右侧留给正极端子
+    let term = (wf - body).max(2.0);
+    let stroke = if h >= 15 { 2.0 } else { 1.0 };
+    let radius = (hf * 0.28).max(1.5);
+
+    cv.rounded_rect(x as f32, y as f32, body, hf, radius, stroke, shell);
+
+    let th = (hf * 0.4).round().max(2.0);
+    cv.rounded_rect(
+        x as f32 + body + 1.0,
+        y as f32 + (hf - th) * 0.5,
+        term,
+        th,
+        term * 0.4,
+        0.0,
+        shell,
+    );
+
+    let Some((color, pct)) = fill else { return };
+    let inset = stroke + 1.0;
+    let fw_max = (body - inset * 2.0 - 1.0).floor().max(1.0);
+    let fh = (hf - inset * 2.0).floor();
+    if fw_max < 1.0 || fh < 1.0 {
+        return;
+    }
+    let pct = pct.min(100) as f32;
+    if pct <= 0.0 {
+        return;
+    }
+    // 有电就至少画 1px，免得 3% 看起来和 0% 一模一样
+    let fw = (fw_max * pct / 100.0).round().max(1.0).min(fw_max);
+    cv.rounded_rect(
+        x as f32 + inset,
+        y as f32 + inset,
+        fw,
+        fh,
+        1.0,
+        0.0,
+        color,
+    );
+}
+
 fn text_size(dc: HDC, s: &str) -> (i32, i32) {
     unsafe {
         let buf: Vec<u16> = s.encode_utf16().collect();
@@ -2793,7 +3510,7 @@ fn text_size(dc: HDC, s: &str) -> (i32, i32) {
     }
 }
 
-fn pill_text(d: &crate::model::Device) -> String {
+fn value_text(d: &crate::model::Device) -> String {
     match d.battery {
         Some(v) => format!("{v}%"),
         None => "--".to_string(),
@@ -3176,5 +3893,152 @@ mod policy_tests {
         assert!(!should_schedule_rebuild_after_destroy(true, true));
         assert!(!should_schedule_rebuild_after_destroy(true, false));
         assert!(!should_schedule_rebuild_after_destroy(false, false));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 抗锯齿画布的纯像素测试：不碰任何真实窗口/DC，直接写一块内存。
+#[cfg(test)]
+mod canvas_tests {
+    use super::{Canvas, battery_glyph, coverage};
+    use crate::theme;
+
+    fn storage(w: i32, h: i32) -> Vec<u8> {
+        vec![0u8; (w * h * 4) as usize]
+    }
+
+    /// 内存是 BGRA，换算回 theme::Rgb（COLORREF：R 在低字节）。
+    fn px(buf: &[u8], w: i32, x: i32, y: i32) -> u32 {
+        let o = ((y * w + x) * 4) as usize;
+        (buf[o + 2] as u32) | ((buf[o + 1] as u32) << 8) | ((buf[o] as u32) << 16)
+    }
+
+    #[test]
+    fn coverage_is_half_at_the_boundary() {
+        assert_eq!(coverage(0.0), 128);
+        assert_eq!(coverage(0.5), 255);
+        assert_eq!(coverage(-0.5), 0);
+        assert_eq!(coverage(9.0), 255);
+        assert_eq!(coverage(-9.0), 0);
+    }
+
+    #[test]
+    fn clear_paints_the_backdrop_everywhere() {
+        let (w, h) = (8, 6);
+        let mut buf = storage(w, h);
+        // 故意用非灰底色：R≠B 才查得出通道写反（灰色底色会把 bug 掩盖掉）
+        let key = theme::rgb(0x50, 0x7B, 0x86);
+        let mut cv = Canvas::new(buf.as_mut_ptr(), w, h);
+        cv.clear(key);
+        drop(cv);
+        assert_ne!((key & 0xFF), ((key >> 16) & 0xFF), "测试前提：R != B");
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(px(&buf, w, x, y), key, "({x},{y}) 必须是底色");
+            }
+        }
+    }
+
+    /// 1px 描边必须整列落在像素上。压在像素边界上会被劈成相邻两列各 50%，
+    /// 视觉上就是"虚、脏"的细线 —— 电池外壳必须避免这种情况。
+    #[test]
+    fn one_pixel_stroke_lands_on_a_single_pixel_column() {
+        let (w, h) = (40, 30);
+        let mut buf = storage(w, h);
+        let key = theme::rgb(0x50, 0x7B, 0x86);
+        let col = theme::rgb(0xC9, 0x70, 0x70);
+        let mut cv = Canvas::new(buf.as_mut_ptr(), w, h);
+        cv.clear(key);
+        cv.rounded_rect(10.0, 10.0, 20.0, 10.0, 3.0, 1.0, col);
+        drop(cv);
+        assert_eq!(
+            px(&buf, w, 10, 15),
+            col,
+            "左边线应整列满覆盖在 x=10 上"
+        );
+        assert_eq!(px(&buf, w, 9, 15), key, "相邻列不该被劈掉一半");
+        assert_eq!(px(&buf, w, 11, 15), key, "描边内部是空的");
+        // 右边线同样对齐（宽 20 为整数 → 两条边同时落在像素中心线）
+        assert_eq!(px(&buf, w, 30, 15), col, "右边线应整列满覆盖在 x=30 上");
+        assert_eq!(px(&buf, w, 31, 15), key);
+    }
+
+    /// 抗锯齿的核心不变量：边缘像素必须**严格落在底色与图形色之间**。
+    /// 越界 = 出现毛边（旧实现的品红毛边就是这么来的）。
+    #[test]
+    fn antialiased_edges_stay_between_backdrop_and_color() {
+        let (w, h) = (32, 32);
+        let mut buf = storage(w, h);
+        let key = theme::rgb(0x50, 0x7B, 0x86); // 非灰：通道写反会立刻出界
+        let col = theme::rgb(0x6F, 0xA9, 0x86);
+        let mut cv = Canvas::new(buf.as_mut_ptr(), w, h);
+        cv.clear(key);
+        cv.disc(16.5, 16.5, 7.0, col);
+        drop(cv);
+
+        // 内存序 BGRA ↔ COLORREF（R 在低字节）的对应关系
+        let byte = |c: theme::Rgb, i: usize| match i {
+            0 => ((c >> 16) & 0xFF) as u8, // B
+            1 => ((c >> 8) & 0xFF) as u8,  // G
+            _ => (c & 0xFF) as u8,         // R
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                for i in 0..3 {
+                    let v = buf[o + i];
+                    let lo = byte(key, i).min(byte(col, i));
+                    let hi = byte(key, i).max(byte(col, i));
+                    assert!(
+                        v >= lo && v <= hi,
+                        "({x},{y}) 字节{i}={v} 超出底色[{lo},{hi}] → 毛边"
+                    );
+                }
+                assert_eq!(buf[o + 3], 0xFF, "色键合成不看 alpha，但应保持不透明");
+            }
+        }
+        // 圆心是纯图形色；离远的角落仍是底色（= 被色键抠掉的部分）
+        assert_eq!(px(&buf, w, 16, 16), col);
+        assert_eq!(px(&buf, w, 0, 0), key);
+        // 回归：R/B 一旦写反，抠色色键就对不上，整条会变成一块不透明色板
+        assert_eq!(
+            px(&buf, w, 0, 10),
+            key,
+            "底色必须与色键逐位相同，否则背景抠不掉"
+        );
+    }
+
+    /// 图标形态的电池字形：壳 + 填充要画出来，字形以外一个像素都不能动。
+    #[test]
+    fn battery_glyph_draws_inside_its_box_only() {
+        let (w, h) = (40, 24);
+        let mut buf = storage(w, h);
+        // 非灰底色：通道写反时 "框外仍是底色" 会立刻失败
+        let key = theme::rgb(0x50, 0x7B, 0x86);
+        let col = theme::rgb(0x6F, 0xA9, 0x86);
+        let mut cv = Canvas::new(buf.as_mut_ptr(), w, h);
+        cv.clear(key);
+        battery_glyph(&mut cv, 10, 6, 17, 10, col, Some((col, 100)));
+        drop(cv);
+
+        assert_eq!(px(&buf, w, 0, 0), key, "字形框外不能有像素");
+        assert_eq!(px(&buf, w, 39, 23), key, "字形框外不能有像素");
+        let mut painted = 0;
+        for y in 6..16 {
+            for x in 10..30 {
+                if px(&buf, w, x, y) != key {
+                    painted += 1;
+                }
+            }
+        }
+        assert!(painted > 30, "字形应该被画出来，实际着色像素 {painted}");
+
+        // 空槽（离线 / 无电量服务）只有外壳，内部仍是底色
+        let mut buf2 = storage(w, h);
+        let mut cv2 = Canvas::new(buf2.as_mut_ptr(), w, h);
+        cv2.clear(key);
+        battery_glyph(&mut cv2, 10, 6, 17, 10, col, None);
+        drop(cv2);
+        assert_eq!(px(&buf2, w, 17, 10), key, "fill=None 时内部必须留空");
     }
 }

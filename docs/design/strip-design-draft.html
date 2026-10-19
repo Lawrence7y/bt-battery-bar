@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BtBatteryBar 迷你条 · 三套设计方向草稿</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 24px 64px;
+    background: #16171a; color: #d9dade;
+    font: 14px/1.65 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+  }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; color: #f0f0f3; }
+  h2 { font-size: 16px; font-weight: 600; margin: 40px 0 6px; color: #f0f0f3; }
+  h3 { font-size: 13.5px; font-weight: 600; margin: 26px 0 4px; color: #cfd0d6; }
+  p  { margin: 4px 0 12px; color: #a9aab2; max-width: 86ch; }
+  .lede { color: #8e8f98; font-size: 13px; }
+  .tag { display:inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px;
+         background:#26272c; color:#9a9ba3; margin-left:8px; vertical-align: 2px; }
+  .rule { height:1px; background:#26272c; border:0; margin: 34px 0 0; }
+
+  /* ============================ 通用任务栏模拟 ============================ */
+  .shot { margin: 14px 0 6px; border-radius: 10px; overflow: hidden;
+          box-shadow: 0 10px 30px rgba(0,0,0,.45); }
+  .taskbar {
+    height: 48px; display: flex; align-items: center;
+    padding: 0 12px 0 16px; gap: 14px; position: relative;
+  }
+  .taskbar.dark  { background: linear-gradient(180deg,#242424 0%,#1d1d1d 100%); }
+  .taskbar.light { background: linear-gradient(180deg,#f7f7f7 0%,#efefef 100%); }
+
+  .tb-dock { display:flex; gap:10px; margin-left: auto; }
+  .tb-dock i { width:24px; height:24px; border-radius:6px; display:block; opacity:.85; }
+  .dark  .tb-dock i { background:#3a3a3d; }
+  .light .tb-dock i { background:#d8d8dc; }
+  .tb-dock i:nth-child(2){ border-radius:50%; }
+
+  /* 条本体：紧贴托盘簇左侧（与实现里的 GAP_TRAY 一致） */
+  .strip {
+    display: flex; align-items: center; gap: 14px;
+    margin-left: auto; padding: 0 2px; height: 100%;
+    font-family: "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+    white-space: nowrap;
+  }
+  .dark  .strip { color: #E6E6E9; }
+  .light .strip { color: #1B1B1F; }
+
+  /* 托盘簇 */
+  .tray { display:flex; align-items:center; gap:12px; padding-left: 14px; }
+  .dark  .tray { color:#e8e8ea; }
+  .light .tray { color:#1b1b1f; }
+  .tray .glyphs { display:flex; align-items:center; gap:11px;
+                  padding:5px 9px; border-radius:6px; }
+  .dark  .tray .glyphs:hover { background:rgba(255,255,255,.07); }
+  .light .tray .glyphs:hover { background:rgba(0,0,0,.05); }
+  .clock { text-align:right; font-size:12px; line-height:1.25; font-variant-numeric: tabular-nums; }
+  .clock b { font-weight:400; display:block; }
+  .clock span { display:block; opacity:.75; font-size:11.5px; }
+
+  .divider { width:1px; height:22px; background:currentColor; opacity:.14; }
+
+  /* ============================ 方向 A · 无缝 ============================ */
+  .vA .dev { display:flex; align-items:center; gap:7px; font-size:13px; }
+  .vA .dot { width:5px; height:5px; border-radius:50%; flex:none; }
+  .vA .name{ font-weight:400; letter-spacing:.1px; }
+  .vA .val { font-weight:600; font-variant-numeric: tabular-nums; }
+  .vA .dev.off .name { opacity:.55; }
+  .vA .dev.warn .val { color:#C97070; }
+
+  /* ============================ 方向 B · 仪表胶囊 ============================ */
+  .vB { gap:6px; }
+  .vB .cap {
+    display:flex; align-items:center; gap:9px;
+    padding:4px 9px 4px 10px; border-radius:5px; font-size:13px;
+  }
+  .dark  .vB .cap { background:rgba(255,255,255,.07); border:1px solid rgba(255,255,255,.09); }
+  .light .vB .cap { background:rgba(0,0,0,.055); border:1px solid rgba(0,0,0,.07); }
+  .vB .name { font-weight:400; }
+  .vB .val  { font-weight:600; font-variant-numeric:tabular-nums; min-width:34px; text-align:right; }
+  .vB .track{ width:26px; height:3px; border-radius:2px; overflow:hidden; flex:none;
+              background: rgba(140,140,150,.42); }
+  .dark  .vB .track { background: rgba(255,255,255,.16); }
+  .vB .fill { height:100%; border-radius:2px; background:var(--c); }
+  .vB .cap.off .name { opacity:.5; }
+  .vB .cap.warn .val, .vB .cap.warn .fill { color:#C97070; }
+
+  /* ============================ 方向 C · 托盘图标化 ============================ */
+  .vC { gap:11px; }
+  .vC .cell { position:relative; display:flex; align-items:center; gap:6px;
+              font-size:12.5px; padding:5px 6px; border-radius:6px; }
+  .dark  .vC .cell:hover { background:rgba(255,255,255,.08); }
+  .light .vC .cell:hover { background:rgba(0,0,0,.06); }
+  .vC .val { font-weight:600; font-variant-numeric:tabular-nums; }
+  .vC .cell.off .val { opacity:.5; font-weight:400; }
+  .vC .cell.warn .val, .vC .cell.warn .shell { color:#C97070; }
+  .vC .tip {
+    position:absolute; bottom:calc(100% + 8px); left:50%; transform:translateX(-50%);
+    background:#2b2b2f; color:#ececf0; font-size:12px; font-weight:400;
+    padding:4px 9px; border-radius:5px; white-space:nowrap; opacity:0;
+    pointer-events:none; transition:opacity .12s; box-shadow:0 4px 14px rgba(0,0,0,.4);
+  }
+  .light .vC .tip { background:#fff; color:#1b1b1f; border:1px solid #dcdce0; }
+  .vC .cell:hover .tip { opacity:1; }
+
+  /* ============================ 特写 ============================ */
+  .zoom { display:grid; grid-template-columns: repeat(auto-fit,minmax(340px,1fr)); gap:18px; margin-top:16px; }
+  .card { background:#1d1e22; border:1px solid #2a2b30; border-radius:10px; padding:14px 16px 16px; }
+  .card .lbl { font-size:12px; color:#8e8f98; margin-bottom:10px; }
+  .card .canvas { border-radius:8px; padding:14px 14px; display:flex; align-items:center; gap:14px;
+                  transform-origin:left center; }
+  .card .canvas.dark  { background:linear-gradient(180deg,#242424,#1d1d1d); }
+  .card .canvas.light { background:linear-gradient(180deg,#f7f7f7,#efefef); }
+  .card .canvas .strip { margin-left:0; height:auto; transform:scale(1.6); transform-origin:left center;
+                         margin-right:120px; }
+
+  .spec { width:100%; border-collapse:collapse; margin-top:10px; font-size:12.5px; }
+  .spec th,.spec td { text-align:left; padding:6px 10px; border-bottom:1px solid #26272c; vertical-align:top; }
+  .spec th { color:#8e8f98; font-weight:500; width:110px; }
+  .sw { display:inline-block; width:12px; height:12px; border-radius:3px; margin-right:6px;
+        vertical-align:-2px; border:1px solid rgba(255,255,255,.18); }
+  code { background:#26272c; padding:1px 5px; border-radius:4px; font-size:12px; color:#c8c9d0;
+         font-family:Consolas,monospace; }
+</style>
+</head>
+<body>
+
+<h1>BtBatteryBar 迷你条 · 三套设计方向<span class="tag">草稿 v1</span></h1>
+<p class="lede">三套方向共用同一份「克制调色板」与同一套排版规则，差别在于<em>信息载体</em>：A 用纯文字、B 用胶囊+微型仪表、C 用图标。每套都给出暗/亮任务栏两种承载。</p>
+
+<!-- =================================================================== A -->
+<h2>方向 A ·「无缝」Seamless<span class="tag">最不违和</span></h2>
+<p>去掉一切容器：只有状态点、名称、数字。文字颜色<strong>跟随任务栏明暗采样切换</strong>，因此不再需要黑色描边 halo——这是解决「糊」最直接的一步。正常态全为中性色，只有异常（低电/离线）才出现颜色，颜色出现频率最低。</p>
+
+<div class="shot">
+  <div class="taskbar dark">
+    <div class="tb-dock"><i></i><i></i><i></i><i></i></div>
+    <div class="strip vA">
+      <span class="dev"><i class="dot" style="background:#6FA986"></i><span class="name">Keychron K3 Pro</span><span class="val">44%</span></span>
+      <span class="dev"><i class="dot" style="background:#6FA986"></i><span class="name">MX Master 3S</span><span class="val">78%</span></span>
+      <span class="dev warn"><i class="dot" style="background:#C97070"></i><span class="name">EDIFIER W820NB</span><span class="val">5%</span></span>
+      <span class="dev off"><i class="dot" style="background:#8A8A92"></i><span class="name">Xbox 手柄</span><span class="val">--</span></span>
+    </div>
+    <div class="tray">
+      <div class="glyphs">
+        <svg width="11" height="7" viewBox="0 0 11 7"><path d="M1 5.5 5.5 1.5 10 5.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg width="15" height="12" viewBox="0 0 15 12"><path d="M1 4.2a9.5 9.5 0 0 1 13 0M3.4 6.7a6 6 0 0 1 8.2 0M6 9.2a2.3 2.3 0 0 1 3 0" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+        <svg width="14" height="12" viewBox="0 0 14 12"><path d="M1 4.5h2.6L7 1.6v8.8L3.6 7.5H1z" fill="currentColor"/><path d="M9.3 4.2a3.4 3.4 0 0 1 0 3.6M11.3 2.4a6.2 6.2 0 0 1 0 7.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        <svg width="22" height="11" viewBox="0 0 22 11"><rect x=".6" y="1.4" width="17.6" height="8.2" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.1"/><rect x="2.2" y="3" width="9.5" height="5" rx="1.2" fill="currentColor"/><rect x="19.4" y="4" width="1.8" height="3" rx=".9" fill="currentColor"/></svg>
+      </div>
+      <div class="divider"></div>
+      <div class="clock"><b>10:20</b><span>2026/08/26</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="shot">
+  <div class="taskbar light">
+    <div class="tb-dock"><i></i><i></i><i></i><i></i></div>
+    <div class="strip vA">
+      <span class="dev"><i class="dot" style="background:#4E8A66"></i><span class="name">Keychron K3 Pro</span><span class="val">44%</span></span>
+      <span class="dev"><i class="dot" style="background:#4E8A66"></i><span class="name">MX Master 3S</span><span class="val">78%</span></span>
+      <span class="dev warn"><i class="dot" style="background:#B45B5B"></i><span class="name">EDIFIER W820NB</span><span class="val">5%</span></span>
+      <span class="dev off"><i class="dot" style="background:#9A9AA2"></i><span class="name">Xbox 手柄</span><span class="val">--</span></span>
+    </div>
+    <div class="tray">
+      <div class="glyphs">
+        <svg width="11" height="7" viewBox="0 0 11 7"><path d="M1 5.5 5.5 1.5 10 5.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg width="15" height="12" viewBox="0 0 15 12"><path d="M1 4.2a9.5 9.5 0 0 1 13 0M3.4 6.7a6 6 0 0 1 8.2 0M6 9.2a2.3 2.3 0 0 1 3 0" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+        <svg width="14" height="12" viewBox="0 0 14 12"><path d="M1 4.5h2.6L7 1.6v8.8L3.6 7.5H1z" fill="currentColor"/><path d="M9.3 4.2a3.4 3.4 0 0 1 0 3.6M11.3 2.4a6.2 6.2 0 0 1 0 7.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        <svg width="22" height="11" viewBox="0 0 22 11"><rect x=".6" y="1.4" width="17.6" height="8.2" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.1"/><rect x="2.2" y="3" width="9.5" height="5" rx="1.2" fill="currentColor"/><rect x="19.4" y="4" width="1.8" height="3" rx=".9" fill="currentColor"/></svg>
+      </div>
+      <div class="divider"></div>
+      <div class="clock"><b>10:20</b><span>2026/08/26</span></div>
+    </div>
+  </div>
+</div>
+
+<h3>规格</h3>
+<table class="spec">
+  <tr><th>结构</th><td><code>● 名称 数字</code>，无容器、无背景、无描边。设备间距 14px（≈ 现 DEV_GAP）</td></tr>
+  <tr><th>字体</th><td>Segoe UI Variable 13px：名称 <strong>400</strong>，数字 <strong>600 + tabular-nums</strong>；去掉 8 向 halo</td></tr>
+  <tr><th>明暗</th><td>采样任务栏底色取亮度 → 暗栏 <code>#E6E6E9</code> / 亮栏 <code>#1B1B1F</code>，替代写死的纯白+黑边</td></tr>
+  <tr><th>状态</th><td>正常无色；低电 <code>#C97070</code>；离线名称降至 55% 不透明度 + 点 <code>#8A8A92</code></td></tr>
+</table>
+
+<!-- =================================================================== B -->
+<h2>方向 B ·「仪表胶囊」Meter Capsule<span class="tag">结构感 / 推荐</span></h2>
+<p>每个设备一个<strong>极低透明度的圆角胶囊</strong>（Win11 控件 5px 圆角语言），里面是「名称 · 微型电量轨 · 数字」。颜色被限制在 3px 高的电量轨上——<strong>彩色面积比现在的实心方块小一个数量级</strong>，因此整体变暗、变安静，但“还剩多少”反而更好读。状态点取消，离线靠名称变淡 + 空轨表达。</p>
+
+<div class="shot">
+  <div class="taskbar dark">
+    <div class="tb-dock"><i></i><i></i><i></i><i></i></div>
+    <div class="strip vB">
+      <span class="cap"><span class="name">Keychron K3 Pro</span><span class="track"><span class="fill" style="--c:#6FA986;width:44%"></span></span><span class="val">44%</span></span>
+      <span class="cap"><span class="name">MX Master 3S</span><span class="track"><span class="fill" style="--c:#6FA986;width:78%"></span></span><span class="val">78%</span></span>
+      <span class="cap warn"><span class="name">EDIFIER W820NB</span><span class="track"><span class="fill" style="--c:#C97070;width:5%"></span></span><span class="val">5%</span></span>
+      <span class="cap off"><span class="name">Xbox 手柄</span><span class="track"><span class="fill" style="--c:transparent;width:0"></span></span><span class="val">--</span></span>
+    </div>
+    <div class="tray">
+      <div class="glyphs">
+        <svg width="11" height="7" viewBox="0 0 11 7"><path d="M1 5.5 5.5 1.5 10 5.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg width="15" height="12" viewBox="0 0 15 12"><path d="M1 4.2a9.5 9.5 0 0 1 13 0M3.4 6.7a6 6 0 0 1 8.2 0M6 9.2a2.3 2.3 0 0 1 3 0" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+        <svg width="14" height="12" viewBox="0 0 14 12"><path d="M1 4.5h2.6L7 1.6v8.8L3.6 7.5H1z" fill="currentColor"/><path d="M9.3 4.2a3.4 3.4 0 0 1 0 3.6M11.3 2.4a6.2 6.2 0 0 1 0 7.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        <svg width="22" height="11" viewBox="0 0 22 11"><rect x=".6" y="1.4" width="17.6" height="8.2" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.1"/><rect x="2.2" y="3" width="9.5" height="5" rx="1.2" fill="currentColor"/><rect x="19.4" y="4" width="1.8" height="3" rx=".9" fill="currentColor"/></svg>
+      </div>
+      <div class="divider"></div>
+      <div class="clock"><b>10:20</b><span>2026/08/26</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="shot">
+  <div class="taskbar light">
+    <div class="tb-dock"><i></i><i></i><i></i><i></i></div>
+    <div class="strip vB">
+      <span class="cap"><span class="name">Keychron K3 Pro</span><span class="track"><span class="fill" style="--c:#4E8A66;width:44%"></span></span><span class="val">44%</span></span>
+      <span class="cap"><span class="name">MX Master 3S</span><span class="track"><span class="fill" style="--c:#4E8A66;width:78%"></span></span><span class="val">78%</span></span>
+      <span class="cap warn"><span class="name">EDIFIER W820NB</span><span class="track"><span class="fill" style="--c:#B45B5B;width:5%"></span></span><span class="val">5%</span></span>
+      <span class="cap off"><span class="name">Xbox 手柄</span><span class="track"><span class="fill" style="--c:transparent;width:0"></span></span><span class="val">--</span></span>
+    </div>
+    <div class="tray">
+      <div class="glyphs">
+        <svg width="11" height="7" viewBox="0 0 11 7"><path d="M1 5.5 5.5 1.5 10 5.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg width="15" height="12" viewBox="0 0 15 12"><path d="M1 4.2a9.5 9.5 0 0 1 13 0M3.4 6.7a6 6 0 0 1 8.2 0M6 9.2a2.3 2.3 0 0 1 3 0" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+        <svg width="14" height="12" viewBox="0 0 14 12"><path d="M1 4.5h2.6L7 1.6v8.8L3.6 7.5H1z" fill="currentColor"/><path d="M9.3 4.2a3.4 3.4 0 0 1 0 3.6M11.3 2.4a6.2 6.2 0 0 1 0 7.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        <svg width="22" height="11" viewBox="0 0 22 11"><rect x=".6" y="1.4" width="17.6" height="8.2" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.1"/><rect x="2.2" y="3" width="9.5" height="5" rx="1.2" fill="currentColor"/><rect x="19.4" y="4" width="1.8" height="3" rx=".9" fill="currentColor"/></svg>
+      </div>
+      <div class="divider"></div>
+      <div class="clock"><b>10:20</b><span>2026/08/26</span></div>
+    </div>
+  </div>
+</div>
+
+<h3>规格</h3>
+<table class="spec">
+  <tr><th>胶囊</th><td>圆角 5px，内距 4/9px；暗栏 <code>rgba(255,255,255,.07)</code>+描边 <code>.09</code>，亮栏 <code>rgba(0,0,0,.055)</code>+描边 <code>.07</code>（同 Win11 任务栏按钮 hover 的分量）</td></tr>
+  <tr><th>电量轨</th><td>26×3px，圆角 2px；轨道 <code>rgba(255,255,255,.16)</code>；填充 ≥50% <code>#6FA986</code>／20–49% <code>#C9A159</code>／&lt;20% <code>#C97070</code>／-- 空轨</td></tr>
+  <tr><th>字体</th><td>名称 400、数字 600 tabular；字重下调后小字号明显更干净</td></tr>
+  <tr><th>状态</th><td>无状态点。离线 = 名称 50% 透明 + 空轨 <code>--</code>；低电 = 轨与数字同变 <code>#C97070</code></td></tr>
+</table>
+
+<!-- =================================================================== C -->
+<h2>方向 C ·「托盘图标化」Tray Glyph<span class="tag">最紧凑</span></h2>
+<p>把条做成<strong>托盘图标的延伸</strong>：每台设备一个迷你电池字形 + 数字，名称移到悬停提示（点击仍弹溢出面板）。视觉上和右侧的网络/音量/电池图标是同一套语言，条宽能缩掉约 40%，多设备时不挤占任务栏。代价是名称的“一眼可读”降级为“悬停才知”。</p>
+
+<div class="shot">
+  <div class="taskbar dark">
+    <div class="tb-dock"><i></i><i></i><i></i><i></i></div>
+    <div class="strip vC">
+      <span class="cell">
+        <svg class="shell" width="17" height="11" viewBox="0 0 17 11"><rect x=".55" y=".8" width="13.6" height="9.4" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.1"/><rect x="2.1" y="2.3" width="5.6" height="6.4" rx="1.1" fill="#6FA986"/><rect x="15.1" y="3.6" width="1.7" height="3.8" rx=".85" fill="currentColor"/></svg>
+        <span class="val">44%</span><span class="tip">Keychron K3 Pro · 键盘</span>
+      </span>
+      <span class="cell">
+        <svg class="shell" width="17" height="11" viewBox="0 0 17 11"><rect x=".55" y=".8" width="13.6" height="9.4" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.1"/><rect x="2.1" y="2.3" width="10.1" height="6.4" rx="1.1" fill="#6FA986"/><rect x="15.1" y="3.6" width="1.7" height="3.8" rx=".85" fill="currentColor"/></svg>
+        <span class="val">78%</span><span class="tip">Logitech MX Master 3S · 鼠标</span>
+      </span>
+      <span class="cell warn">
+        <svg class="shell" width="17" height="11" viewBox="0 0 17 11"><rect x=".55" y=".8" width="13.6" height="9.4" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.1"/><rect x="2.1" y="2.3" width=".9" height="6.4" rx=".45" fill="#C97070"/><rect x="15.1" y="3.6" width="1.7" height="3.8" rx=".85" fill="currentColor"/></svg>
+        <span class="val">5%</span><span class="tip">EDIFIER W820NB · 耳机</span>
+      </span>
+      <span class="cell off">
+        <svg class="shell" width="17" height="11" viewBox="0 0 17 11"><rect x=".55" y=".8" width="13.6" height="9.4" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.1" stroke-dasharray="2.4 2"/><rect x="15.1" y="3.6" width="1.7" height="3.8" rx=".85" fill="currentColor"/></svg>
+        <span class="val">--</span><span class="tip">Xbox 手柄 · 离线</span>
+      </span>
+    </div>
+    <div class="tray">
+      <div class="glyphs">
+        <svg width="11" height="7" viewBox="0 0 11 7"><path d="M1 5.5 5.5 1.5 10 5.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg width="15" height="12" viewBox="0 0 15 12"><path d="M1 4.2a9.5 9.5 0 0 1 13 0M3.4 6.7a6 6 0 0 1 8.2 0M6 9.2a2.3 2.3 0 0 1 3 0" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+        <svg width="14" height="12" viewBox="0 0 14 12"><path d="M1 4.5h2.6L7 1.6v8.8L3.6 7.5H1z" fill="currentColor"/><path d="M9.3 4.2a3.4 3.4 0 0 1 0 3.6M11.3 2.4a6.2 6.2 0 0 1 0 7.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        <svg width="22" height="11" viewBox="0 0 22 11"><rect x=".6" y="1.4" width="17.6" height="8.2" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.1"/><rect x="2.2" y="3" width="9.5" height="5" rx="1.2" fill="currentColor"/><rect x="19.4" y="4" width="1.8" height="3" rx=".9" fill="currentColor"/></svg>
+      </div>
+      <div class="divider"></div>
+      <div class="clock"><b>10:20</b><span>2026/08/26</span></div>
+    </div>
+  </div>
+</div>
+
+<h3>规格</h3>
+<table class="spec">
+  <tr><th>单元</th><td>16px 电池字形 + 12.5px 数字（600 tabular），间距 6px；设备间 11px；hover 出圆角提示条显示全名</td></tr>
+  <tr><th>字形</th><td>外壳用当前文字色 1.1px 描边（跟随明暗），填充块用状态色；离线外壳改虚线、填充为空</td></tr>
+  <tr><th>颜色</th><td>同 A/B 的克制三色；正常态外壳即中性色，不额外发亮</td></tr>
+  <tr><th>取舍</th><td>条宽最省；名称不可见 → 需保留现有溢出面板与 hover 兜底</td></tr>
+</table>
+
+<hr class="rule">
+<h2>三套共用的技术底座（无论选哪套都要做）</h2>
+<table class="spec">
+  <tr><th>1. 去掉描边 halo</th><td>根因是 <code>NONANTIALIASED_QUALITY</code> + 8 向 1px 黑边：锯齿字被描粗。改为任务栏采样定明暗 → 前景色自适应 → 描边整个不需要，字自然干净。</td></tr>
+  <tr><th>2. 抠色 → 逐像素 alpha</th><td>现在 <code>LWA_COLORKEY</code> 品红抠色会让抗锯齿边缘沾品红边，这是当初被迫用硬边字的原因。换 <code>UpdateLayeredWindow</code>（32bpp 预乘 alpha）后即可正常抗锯齿，胶囊/圆角/半透明也才能实现。退路：保持抠色，但文字一律落在不透明胶囊内。</td></tr>
+  <tr><th>3. 调色板降饱和</th><td>绿 <code>#1FB854→#6FA986</code>，橙 <code>#F0A010→#C9A159</code>，红 <code>#E83A3A→#C97070</code>，白字 <code>#FFFFFF→#E6E6E9</code>，点灰 <code>#C8C8CE→#8A8A92</code>（亮栏另配一套深色变体）。</td></tr>
+  <tr><th>4. 字重与圆角</th><td>名称 600→400、数字保持 600；所有几何仍走 <code>Metrics::st()</code> 做 DPI 缩放，圆角用 <code>RoundRect</code>。</td></tr>
+</table>
+
+</body>
+</html>

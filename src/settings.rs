@@ -16,6 +16,11 @@ pub const DEFAULT_TEXT_PCT: u32 = 100;
 pub const MIN_TEXT_PCT: u32 = 70;
 pub const MAX_TEXT_PCT: u32 = 160;
 
+/// 形态：文字（状态点 + 设备名 + 电量）。
+pub const STYLE_TEXT: &str = "text";
+/// 形态：图标（迷你电池字形 + 电量，设备名走悬停提示）。
+pub const STYLE_GLYPH: &str = "glyph";
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct KnownDevice {
@@ -63,6 +68,9 @@ pub struct Settings {
     /// known_devices 有 40 台淘汰逻辑，用户手动改的名字不能跟着被淘汰。
     /// 旧 settings.json 缺此字段时由 #[serde(default)] 落到空表。
     pub custom_names: HashMap<String, String>,
+    /// 条的形态："text" = 文字（状态点 + 设备名 + 电量），
+    /// "glyph" = 图标（迷你电池字形 + 电量，设备名靠悬停提示）。
+    pub strip_style: String,
 }
 
 impl Default for Settings {
@@ -82,6 +90,7 @@ impl Default for Settings {
             strip_side: "right".into(),
             text_pct: DEFAULT_TEXT_PCT,
             custom_names: HashMap::new(),
+            strip_style: STYLE_TEXT.into(),
         }
     }
 }
@@ -103,6 +112,10 @@ impl Settings {
         // TopMost was removed: the strip embeds into the taskbar and must
         // never float above fullscreen apps. Force the legacy field off.
         cfg.topmost = false;
+        // settings.json 可手改：不认识的形态值一律回落到文字形态。
+        if cfg.strip_style != STYLE_TEXT && cfg.strip_style != STYLE_GLYPH {
+            cfg.strip_style = STYLE_TEXT.into();
+        }
         cfg
     }
 
@@ -137,6 +150,11 @@ impl Settings {
 
     pub fn dock_left(&self) -> bool {
         self.strip_side.eq_ignore_ascii_case("left")
+    }
+
+    /// 当前形态是否是"图标"（电池字形 + 电量）。未知值一律按文字形态处理。
+    pub fn glyph_style(&self) -> bool {
+        self.strip_style == STYLE_GLYPH
     }
 
     pub fn is_shown(&self, address: &str) -> bool {
@@ -449,6 +467,32 @@ mod tests {
         let old = r#"{"poll_seconds":60}"#;
         let migrated: Settings = serde_json::from_str(old).unwrap();
         assert!(!migrated.dock_left());
+    }
+
+    /// 两种形态的默认值、切换与持久化；旧 settings.json 缺字段必须落到文字形态。
+    #[test]
+    fn strip_style_defaults_text_and_roundtrips() {
+        assert!(!Settings::default().glyph_style());
+        assert_eq!(Settings::default().strip_style, STYLE_TEXT);
+
+        let s = Settings {
+            strip_style: STYLE_GLYPH.into(),
+            ..Settings::default()
+        };
+        assert!(s.glyph_style());
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(back.glyph_style());
+
+        // 旧文件没有 strip_style 字段
+        let legacy: Settings = serde_json::from_str(r#"{"poll_seconds":30}"#).unwrap();
+        assert!(!legacy.glyph_style());
+
+        // 手改出的非法值不算"图标形态"
+        let bad = Settings {
+            strip_style: "rainbow".into(),
+            ..Settings::default()
+        };
+        assert!(!bad.glyph_style());
     }
 
     #[test]

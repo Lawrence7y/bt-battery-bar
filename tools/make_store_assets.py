@@ -36,18 +36,25 @@ MAGENTA = (255, 0, 255)
 
 
 def load_strip() -> Image.Image:
-    """Load the real strip render and turn the magenta key into transparency."""
+    """Load the real strip render and key out its background into transparency.
+
+    背景色从左上角取样，而不是写死品红：旧版条的色键是固定的 (255,0,255)，
+    新版的色键是**采样到的任务栏底色**（每次运行都可能不同，本机实测是橄榄色）。
+    品红仍然一并抠掉，好让旧的 strip-self.bmp 也能正常用。
+    """
     source = STRIP_SRC if STRIP_SRC.exists() else STRIP_FALLBACK
     if source == STRIP_FALLBACK:
         return Image.open(source).convert("RGBA")
     im = Image.open(source).convert("RGB")
     px = im.load()
+    # 条的四角永远是纯色底（内容垂直居中且左右留白），角落色即色键色。
+    bg = px[0, 0]
     out = Image.new("RGBA", im.size)
     po = out.load()
     for y in range(im.height):
         for x in range(im.width):
             r, g, b = px[x, y]
-            if (r, g, b) == MAGENTA:
+            if (r, g, b) == bg or (r, g, b) == MAGENTA:
                 po[x, y] = (0, 0, 0, 0)
             else:
                 po[x, y] = (r, g, b, 255)
