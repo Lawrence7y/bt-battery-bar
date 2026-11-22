@@ -66,6 +66,9 @@ Assert-Payload -Exe $exe
 
 # ---- 4. copy payload + sync manifest version ----
 Copy-Item $exe (Join-Path $layout "bt-battery-bar.exe") -Force
+# Hard check that the layout copy is the exe we just built (not a hand-copied
+# leftover). This is the "stale payload" failure this script exists to prevent.
+Assert-PayloadFresh -Built $exe -Copy (Join-Path $layout "bt-battery-bar.exe")
 Write-Host "==> copied payload to msix\layout\bt-battery-bar.exe"
 
 # Read/write the manifest as explicit UTF-8 *without* BOM: PowerShell 5.1's
@@ -86,6 +89,8 @@ $out = Join-Path $root "msix\BtBatteryBar-$AppxVersion.msix"
 $makeappx = Get-SdkTool "makeappx.exe"
 Write-Host "==> makeappx pack -> $out"
 Invoke-Native "makeappx failed" -OnlyMatching "Packing |succeeded|error|Error" { & $makeappx pack /d $layout /p $out /o }
+# Catch "makeappx wrote somewhere else" / "an old .msix is still lying around".
+Assert-PackageNewer -Package $out -Built $exe
 Write-Host ("    artifact: {0} ({1:N0} KB)" -f $out, ((Get-Item $out).Length / 1KB))
 
 # ---- 6. optional signing ----

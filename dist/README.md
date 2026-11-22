@@ -20,7 +20,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-dea584?logo=rust&logoColor=white)](https://rustup.rs)
 [![License](https://img.shields.io/github/license/Lawrence7y/bt-battery-bar?color=3fb650)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/Lawrence7y/bt-battery-bar?style=flat&color=f5c518)](https://github.com/Lawrence7y/bt-battery-bar/stargazers)
-[![Binary size](https://img.shields.io/badge/体积-约%200.4%20MB-informational)](#-特性一览)
+[![Binary size](https://img.shields.io/badge/体积-约%200.5%20MB-informational)](#-特性一览)
 [![RAM](https://img.shields.io/badge/内存-空闲约%2010%20MB-informational)](#-特性一览)
 
 </div>
@@ -33,7 +33,7 @@
 
 它解决一个简单却高频的痛点：**无线设备总在你最需要的时候没电**。有了它，电量信息始终在视野角落，鼠标没电再也不用等到会议中途。
 
-- 单文件原生二进制，体积约 **0.4 MB**
+- 单文件原生二进制，体积约 **0.5 MB**（实测 533 KB，`opt-level="z"` + LTO + 静态 CRT）
 - 常驻内存实测约 **23–24 MB 工作集 / 约 5 MB 私有内存**（2560x1440@150%、7 台蓝牙+2.4G 设备在线时测得），轮询为稀疏短进程级操作，无 WebView
 - 读取走 Windows GATT **电池服务 (0x180F / 0x2A19)**、罗技 **HID++**、以及 2.4G 接收器的 HID 厂商报告，纯系统 API，无需额外驱动
 - **真正嵌入任务栏**：以 `WS_CHILD + SetParent` 挂到主任务栏 `Shell_TrayWnd` 上，是任务栏的一部分（不是屏幕坐标悬浮覆盖）；自动跟随任务栏位置/尺寸/DPI（Per-Monitor V2；150% 缩放下字号/间距按 1.5× 渲染，已实机验证）

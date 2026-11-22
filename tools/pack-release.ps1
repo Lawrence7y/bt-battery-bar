@@ -44,6 +44,10 @@ foreach ($dir in @($dist, $release)) {
 }
 Copy-Item $exe (Join-Path $dist "bt-battery-bar.exe") -Force
 Copy-Item $exe (Join-Path $release "bt-battery-bar.exe") -Force
+# The distributed copies must be byte-identical to the build (a stale copy here
+# is how an old / console-subsystem exe once reached users).
+Assert-PayloadFresh -Built $exe -Copy (Join-Path $dist "bt-battery-bar.exe")
+Assert-PayloadFresh -Built $exe -Copy (Join-Path $release "bt-battery-bar.exe")
 # Keep the shipped README identical to the repo README instead of a stale copy.
 Copy-Item (Join-Path $root "README.md") (Join-Path $dist "README.md") -Force
 Write-Host "==> dist\bt-battery-bar.exe, release\bt-battery-bar.exe, dist\README.md synced"

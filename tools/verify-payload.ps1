@@ -61,3 +61,36 @@ function Get-CrateVersion {
     while ($parts.Count -lt 4) { $parts += "0" }
     return ($parts[0..3] -join '.')
 }
+
+# The other half of the "payload drifted from source" failure: a copy that was
+# made by hand (or left over from an earlier build) being packaged instead of
+# the exe that was just built. Compares content, not timestamps.
+function Assert-PayloadFresh {
+    param(
+        [Parameter(Mandatory = $true)][string]$Built,
+        [Parameter(Mandatory = $true)][string]$Copy
+    )
+    if (-not (Test-Path $Copy)) { throw "payload copy not found: $Copy" }
+    $a = (Get-FileHash -Algorithm SHA256 -LiteralPath $Built).Hash
+    $b = (Get-FileHash -Algorithm SHA256 -LiteralPath $Copy).Hash
+    if ($a -ne $b) {
+        throw "packaged payload is stale: $Copy`n    built: $a`n    copy : $b`n  Re-run the pack script so the copy is refreshed from target\release."
+    }
+    Write-Host ("    payload copy matches the build (SHA256 {0}...)" -f $a.Substring(0, 12))
+}
+
+# A package must not predate the exe it is supposed to contain. Catches
+# "makeappx/signtool silently wrote somewhere else" and re-using an old .msix.
+function Assert-PackageNewer {
+    param(
+        [Parameter(Mandatory = $true)][string]$Package,
+        [Parameter(Mandatory = $true)][string]$Built
+    )
+    if (-not (Test-Path $Package)) { throw "package not found: $Package" }
+    $pkg = (Get-Item -LiteralPath $Package).LastWriteTimeUtc
+    $exe = (Get-Item -LiteralPath $Built).LastWriteTimeUtc
+    if ($pkg -lt $exe) {
+        throw "package is older than the built exe: $Package ($pkg) < $Built ($exe)"
+    }
+    Write-Host "    package is newer than the built exe"
+}

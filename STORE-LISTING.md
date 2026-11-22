@@ -14,7 +14,7 @@ BtBatteryBar is a lightweight Windows utility that embeds a mini battery bar dir
 - **Truly embedded in the taskbar** — sits next to the clock as a native part of the taskbar (not a floating overlay), automatically follows taskbar position/size/DPI, and survives Explorer restarts.
 - **Broad device support** — reads the standard Bluetooth GATT Battery Service (0x180F), Logitech HID++ (Unifying/Lightspeed/receivers/wired), plus common 2.4G dongle protocols (Compx/ATK/Sonix & more) via plain system APIs. No extra drivers needed.
 - **Fast & event-driven** — connect/disconnect detected within ~1–2 seconds via system events; devices that support push notifications update instantly through GATT Notify.
-- **Feather-light** — single ~0.4 MB native executable, no Electron, no WebView; idles around 10–12 MB of RAM.
+- **Feather-light** — single ~0.5 MB native executable, no Electron, no WebView; idles around 10–12 MB of RAM.
 - **Color-coded at a glance** — green ≥50%, orange 20–49%, red <20%, with tray bubble alerts when a device drops to 20%.
 - **Overflow panel** — too many devices? A "+n" pill opens the full list so nothing is ever cut off.
 - **Full-screen friendly** — when embedded it never covers your games or videos; even in fallback floating mode it auto-hides during full-screen apps.
@@ -45,7 +45,7 @@ Initial release on Microsoft Store.
 7. Adjustable polling interval: 30 s / 1 min / 5 min
 8. Overflow "+n" panel when many devices are connected
 9. Survives Explorer restarts with automatic re-embedding
-10. Extremely lightweight: ~0.4 MB binary, ~10 MB RAM
+10. Extremely lightweight: ~0.5 MB binary, ~10 MB RAM
 11. Autostart with Windows
 12. Dark & light theme aware
 13. Demo mode to preview the UI (`bt-battery-bar.exe demo`)
@@ -83,7 +83,7 @@ BtBatteryBar 是一款轻量级 Windows 工具，它在任务栏内部嵌入一�
 - **真正嵌入任务栏**：紧挨时钟显示，是任务栏的一部分（非悬浮窗），自动跟随任务栏位置/尺寸/DPI，Explorer 重启后自动恢复。
 - **广泛设备支持**：标准蓝牙 GATT 电池服务、罗技 HID++（Unifying/Lightspeed/接收器/有线）、常见 2.4G 接收器协议（Compx/ATK/Sonix 等），纯系统 API，无需驱动。
 - **事件驱动、刷新快**：设备连接/断开约 1–2 秒内显示；支持推送的设备电量即时更新。
-- **极致轻量**：单文件约 0.4 MB 原生程序，无运行时依赖，空闲内存约 10–12 MB。
+- **极致轻量**：单文件约 0.5 MB 原生程序，无运行时依赖，空闲内存约 10–12 MB。
 - **颜色一目了然**：绿 ≥50%、橙 20–49%、红 <20%；电量 ≤20% 时托盘气泡提醒。
 - **溢出面板**：设备过多时显示 "+n"，点击查看完整列表。
 - **全屏友好**：内嵌模式绝不遮挡游戏/视频；降级浮动模式下检测到全屏自动隐藏。
@@ -103,7 +103,7 @@ BtBatteryBar 是一款轻量级 Windows 工具，它在任务栏内部嵌入一�
 7. 轮询间隔可调：30 秒 / 1 分钟 / 5 分钟
 8. 多设备时显示 "+n" 溢出面板
 9. Explorer 重启自动恢复嵌入
-10. 极致轻量：约 0.4 MB、约 10 MB 内存、零依赖
+10. 极致轻量：约 0.5 MB、约 10 MB 内存、零依赖
 11. 支持开机自启
 12. 自动跟随系统深色/浅色主题
 13. 内置 demo 模式预览界面

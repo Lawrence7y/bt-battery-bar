@@ -1,0 +1,64 @@
+name: CI
+
+# 这个项目已上架 Microsoft Store，历史上真出过两次"包里是旧 exe / 是 console 子系统"
+# 的事故（见 tools/verify-payload.ps1 的注释）。在 CI 上把「测试 + lint + 载荷体检」
+# 固定下来，避免只靠本地手工跑。
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test + clippy + payload verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (1.85 = edition 2024 的最低版本)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.85
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # 先跑测试：全仓 107 个单测，不需要任何硬件（HID / 蓝牙协议解析都是纯函数）。
+      - name: cargo test
+        run: cargo test --all-targets
+
+      # clippy 的 47 条历史 warning 已清空；这条从现在起是硬门禁。
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # 发布配置（opt-level=z + LTO + panic=abort + 静态 CRT）必须能构建。
+      - name: cargo build --release
+        run: cargo build --release
+
+      # PE 子系统必须是 GUI（否则双击弹黑框），且不能依赖 VC++ 运行时。
+      - name: verify payload
+        shell: pwsh
+        run: |
+          . .\tools\verify-payload.ps1
+          Assert-Payload -Exe .\target\release\bt-battery-bar.exe
+
+      # 商店包/安装包脚本只做语法检查：签名证书不在仓库里，完整打包在本地做。
+      - name: packaging scripts parse
+        shell: pwsh
+        run: |
+          $files = @('tools\verify-payload.ps1','tools\pack-msix.ps1','tools\pack-release.ps1','tools\publish-release.ps1')
+          $bad = 0
+          foreach ($f in $files) {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f).Path, [ref]$null, [ref]$errs)
+            if ($errs.Count -gt 0) {
+              $bad++
+              Write-Host "FAIL $f"
+              $errs | ForEach-Object { Write-Host ("  " + $_.Message) }
+            } else { Write-Host "OK   $f" }
+          }
+          if ($bad -gt 0) { throw "$bad packaging script(s) failed to parse" }
