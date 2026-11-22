@@ -51,6 +51,19 @@ namespace BtBatteryBarUninstall
             // 安装目录 = 本程序所在目录
             string dir = Path.GetDirectoryName(Application.ExecutablePath);
 
+            // 只有当本程序确实位于安装目录（%LOCALAPPDATA%\BtBatteryBar）时，
+            // 才允许递归清空整个目录。
+            //
+            // 为什么必须校验：用户 / 第三方工具完全可能把这个 uninstall.exe 拷到
+            // 桌面、下载目录、D:\ 根目录再双击。旧实现无条件 Directory.Delete(dir, true)
+            // 会把 **那个** 目录整个删掉 —— 这是真实的数据损毁场景。
+            string expected = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "BtBatteryBar");
+            bool isInstallDir = dir != null &&
+                string.Equals(dir.TrimEnd('\\'), expected.TrimEnd('\\'),
+                              StringComparison.OrdinalIgnoreCase);
+
             // 先切换工作目录，避免本进程占用安装目录导致无法删除
             try { Environment.CurrentDirectory = Path.GetTempPath(); } catch { }
 
@@ -82,12 +95,34 @@ namespace BtBatteryBarUninstall
             {
                 if (dir != null && Directory.Exists(dir))
                 {
-                    foreach (string f in Directory.GetFiles(dir))
+                    if (isInstallDir)
                     {
-                        try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
-                        try { File.Delete(f); } catch { }
+                        // 确认是安装目录：递归清空（含本程序写在那里的 settings.json / debug.log）
+                        foreach (string f in Directory.GetFiles(dir))
+                        {
+                            try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
+                            try { File.Delete(f); } catch { }
+                        }
+                        try { Directory.Delete(dir, true); } catch { }
                     }
-                    try { Directory.Delete(dir, true); } catch { }
+                    else
+                    {
+                        // 不是安装目录（被拷贝到别处运行）：只删我们自己的两个文件，
+                        // 绝不碰同目录下的其它文件。
+                        foreach (string name in new string[] { "bt-battery-bar.exe", "uninstall.exe" })
+                        {
+                            string f = Path.Combine(dir, name);
+                            try
+                            {
+                                if (File.Exists(f))
+                                {
+                                    File.SetAttributes(f, FileAttributes.Normal);
+                                    File.Delete(f);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
                 }
             }
             catch { }
@@ -98,7 +133,11 @@ namespace BtBatteryBarUninstall
             {
                 string self = Application.ExecutablePath;
                 MoveFileEx(self, null, MOVEFILE_DELAY_UNTIL_REBOOT);
-                MoveFileEx(dir, null, MOVEFILE_DELAY_UNTIL_REBOOT);
+                // 只有在安装目录里才调度删除目录本身（重启后删除的前提是目录已空）。
+                if (isInstallDir)
+                {
+                    MoveFileEx(dir, null, MOVEFILE_DELAY_UNTIL_REBOOT);
+                }
             }
             catch { }
         }
