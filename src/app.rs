@@ -39,7 +39,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CheckMenuRadioItem, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    FindWindowW,
     GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetAncestor,
     GetClientRect, GetCursorPos, GetMessageW, GetParent, GetWindowLongPtrW,
     GetWindowRect, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, LoadCursorW,
@@ -753,7 +754,7 @@ impl App {
             self.teardown_resources();
             self.remove_tray_icon();
             if let Some(h) = self.tray_hicon() {
-                let _ = DeleteObject(HGDIOBJ(h.0));
+                let _ = DestroyIcon(h);
             }
             let _ = DeleteObject(HGDIOBJ(self.name_font().0));
             let _ = DeleteObject(HGDIOBJ(self.value_font().0));
@@ -780,6 +781,13 @@ impl App {
 
     fn add_tray_icon(&self) {
         let icon = icon::make_icon(None).unwrap();
+        // Explorer 重启后 finish_recreate() 会再调一次本函数：直接覆盖槽位
+        // 会丢掉上一个 HICON（连同它内部的两张位图），所以先释放。
+        if let Some(old) = self.tray_hicon() {
+            unsafe {
+                let _ = DestroyIcon(old);
+            }
+        }
         *self.tray_icon.lock().unwrap() = icon.0 as i64;
         let nid = self.notify_data(icon, "蓝牙电量");
         unsafe {
@@ -799,8 +807,11 @@ impl App {
         {
             let mut slot = self.tray_icon.lock().unwrap();
             if *slot != 0 {
+                // 图标必须用 DestroyIcon：DeleteObject 对 CreateIconIndirect
+                // 生成的 HICON 无效（返回 FALSE），每个轮询周期会漏掉图标本体
+                // 及其内部两张位图 —— 实测每次 update_tray 稳定 +3 个 GDI 句柄。
                 unsafe {
-                    let _ = DeleteObject(HGDIOBJ(*slot as *mut core::ffi::c_void));
+                    let _ = DestroyIcon(HICON(*slot as *mut core::ffi::c_void));
                 }
             }
             *slot = icon.0 as i64;
