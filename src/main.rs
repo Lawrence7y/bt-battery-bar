@@ -133,9 +133,11 @@ fn main() {
     }
 
     // ---- GUI 启动路径：单实例保护 ----
-    // 重复启动（开机自启 + 手动双击）直接退出，但给出可见提示，不再静默。
+    // 重复启动（开机自启 + 手动双击）直接退出，但必须给出**可见**反馈：
+    // 这里原来是 println!，而 GUI 子系统下没有控制台，等于静默退出 ——
+    // 用户双击第二次会以为程序没启动。
     if single_instance_taken() {
-        println!("BtBatteryBar 已在运行，本次启动已忽略。");
+        activate_running_instance();
         return;
     }
 
@@ -146,6 +148,37 @@ fn main() {
     let _ = app::APP.set(app.clone());
     let code = app.run();
     std::process::exit(code);
+}
+
+/// 已经有了一个实例在跑：让它的菜单弹出来，比"什么也不发生"好得多。
+///
+/// 找的是隐藏的 helper 窗口（类名与条相同，但它是顶层 WS_POPUP）：
+/// 条嵌入任务栏后变成 WS_CHILD，FindWindowW 找不到子窗口。
+/// 万一找不到（旧版本没有这个类，或窗口正在重建），退回一个 MessageBox。
+fn activate_running_instance() {
+    unsafe {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, MB_ICONINFORMATION, MB_OK, MessageBoxW, PostMessageW,
+            RegisterWindowMessageW,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let msg = RegisterWindowMessageW(w!("BtBatteryBarActivate"));
+        let helper = FindWindowW(w!("BtBatteryBarStrip"), PCWSTR::null()).unwrap_or_default();
+        if msg != 0
+            && !helper.0.is_null()
+            && PostMessageW(helper, msg, WPARAM(0), LPARAM(0)).is_ok()
+        {
+            return;
+        }
+        MessageBoxW(
+            None,
+            w!("BtBatteryBar 已经在运行。\n\n电量条应该在任务栏右下角（托盘左侧）；\n如果看不到，检查托盘图标是否被折叠，\n或右键电量条打开菜单。"),
+            w!("BtBatteryBar"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
 }
 
 /// true = 已有实例在运行（互斥体已存在）。

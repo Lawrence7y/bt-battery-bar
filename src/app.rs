@@ -29,6 +29,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
     RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_DEVICENAME, RegisterRawInputDevices,
@@ -44,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetAncestor,
     GetClientRect, GetCursorPos, GetMessageW, GetParent, GetWindowLongPtrW,
     GetWindowRect, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, LoadCursorW,
-    MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
     PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SW_HIDE,
     SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -52,7 +53,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
     TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS,
+    WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_INPUT,
+    WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_TIMER,
     WNDCLASS_STYLES, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -148,6 +150,18 @@ const MID_FONT_XL: usize = 1023;
 const MID_STYLE_TEXT: usize = 1024;
 const MID_STYLE_GLYPH: usize = 1025;
 const MID_DEV_BASE: usize = 3100;
+/// 设备条目上限 = known_devices 上限。两个上限曾经不一致（16 vs 40），
+/// 导致记住的设备在菜单里根本管不了；现在统一，Windows 菜单自己会滚动。
+const MAX_MENU_DEVICES: usize = crate::settings::MAX_KNOWN_DEVICES;
+/// 「某一台设备」的小菜单（条上右键命中设备时弹出）动作 id。
+const MID_DEV_ACT_HIDE: usize = 3400;
+const MID_DEV_ACT_RENAME: usize = 3401;
+/// 设备级低电量阈值：0 = 该设备静音，1 = 跟随全局，10/20/30 = 覆盖。
+const MID_DEV_ACT_LOW_MUTE: usize = 3410;
+const MID_DEV_ACT_LOW_GLOBAL: usize = 3411;
+const MID_DEV_ACT_LOW10: usize = 3412;
+const MID_DEV_ACT_LOW20: usize = 3413;
+const MID_DEV_ACT_LOW30: usize = 3414;
 /// 「重命名设备」子菜单条目 id 基址（避开 MID_DEV_BASE..+MAX_MENU_DEVICES=3116）。
 const MID_RENAME_BASE: usize = 3300;
 
@@ -158,7 +172,6 @@ const FONT_PRESETS: [(usize, u32); 4] = [
     (MID_FONT_L, 120),
     (MID_FONT_XL, 140),
 ];
-const MAX_MENU_DEVICES: usize = 16;
 
 // 设计值（96 DPI 下的像素高）。16 在 150% 缩放下是 24px，用户反馈偏大，
 // 降到 13（150% 下 19.5px），并交给"字号"档位继续微调。
@@ -231,6 +244,11 @@ pub struct App {
     /// 串行化 settings 写盘：`persist_settings()` 在 settings 锁之外写文件，
     /// 两个线程同时写会让共用临时文件互相踩（一个先 rename 走，另一个写空）。
     save_lock: Mutex<()>,
+    /// 第二次启动时广播的 "BtBatteryBarActivate" 消息 id（0 = 未注册）。
+    wm_activate: AtomicU32,
+    /// 「某一台设备」小菜单当前作用的对象：(地址, 系统原名)。
+    /// 与 settings_addrs / rename_items 同一模式：菜单是同步的，返回后立即消费。
+    device_menu_target: Mutex<Option<(String, String)>>,
 }
 
 /// Where the strip window currently sits, in whichever coordinate space is
@@ -326,6 +344,8 @@ impl App {
             tip_text: Mutex::new(String::new()),
             hover_cell: AtomicI32::new(-1),
             save_lock: Mutex::new(()),
+            wm_activate: AtomicU32::new(0),
+            device_menu_target: Mutex::new(None),
         })
     }
 
@@ -532,7 +552,6 @@ impl App {
             return;
         }
         let cooldown = Duration::from_secs(cfg.resend_minutes.saturating_mul(60));
-        let threshold = cfg.low_battery_alert;
         let mut low = self.last_low.lock().unwrap();
         let mut alerts = Vec::new();
         let now = Instant::now();
@@ -540,7 +559,10 @@ impl App {
             if !cfg.is_shown(&d.address) {
                 continue;
             }
+            // 档位优先设备级（右键那台设备 → 低电量阈值），其次全局。
+            // `None` 表示这台设备不提醒（全局关掉，或设备级设成"不提醒"）。
             if let Some(b) = d.battery
+                && let Some(threshold) = cfg.low_alert_for(&d.address)
                 && b <= threshold
             {
                 let allow = low
@@ -677,6 +699,9 @@ impl App {
             // Broadcast sent by Explorer whenever the taskbar is (re)created.
             let tbc = RegisterWindowMessageW(w!("TaskbarCreated"));
             self.wm_taskbar_created.store(tbc, Ordering::Relaxed);
+            // 第二次启动时由 main.rs 广播，让已经在跑的实例把菜单弹出来。
+            let act = RegisterWindowMessageW(w!("BtBatteryBarActivate"));
+            self.wm_activate.store(act, Ordering::Relaxed);
 
             self.add_tray_icon();
             let _ = SetTimer(hwnd, STRIP_TIMER, 1000, None);
@@ -1220,43 +1245,182 @@ impl App {
             id if (MID_RENAME_BASE..MID_RENAME_BASE + MAX_MENU_DEVICES).contains(&id) => {
                 let idx = id - MID_RENAME_BASE;
                 let item = self.rename_items.lock().unwrap().get(idx).cloned();
-                let Some((addr, original)) = item else {
+                if let Some((addr, original)) = item {
+                    self.rename_device(&addr, &original);
+                }
+            }
+            // 条上右键某台设备 → 小菜单
+            MID_DEV_ACT_HIDE | MID_DEV_ACT_RENAME | MID_DEV_ACT_LOW_MUTE
+            | MID_DEV_ACT_LOW_GLOBAL | MID_DEV_ACT_LOW10 | MID_DEV_ACT_LOW20 | MID_DEV_ACT_LOW30 => {
+                let target = self.device_menu_target.lock().unwrap().clone();
+                let Some((addr, original)) = target else {
                     return;
                 };
-                // 读取必须在弹窗前完成并释放锁：对话框跑嵌套消息循环，期间
-                // 定时器会经 paint / process_dirty 再次锁 settings，
-                // std Mutex 不可重入 —— 持锁弹窗必死锁。
-                let current = self
-                    .settings
-                    .lock()
-                    .unwrap()
-                    .custom_name(&addr)
-                    .map(|s| s.to_string());
-                let owner = unsafe { GetAncestor(self.hwnd(), GA_ROOT) };
-                let dpi = unsafe { GetDpiForWindow(owner) };
-                let alias = match crate::rename::prompt(
-                    owner,
-                    dpi as i32,
-                    &original,
-                    current.as_deref(),
-                ) {
-                    crate::rename::RenameResult::Cancelled => return,
-                    crate::rename::RenameResult::Set(name) => name,
-                    crate::rename::RenameResult::Reset => String::new(),
-                };
-                let changed = {
-                    let mut cfg = self.settings.lock().unwrap();
-                    cfg.set_custom_name(&addr, &alias)
-                };
-                if changed {
-                    self.persist_settings();
-                    // 与改字号（MID_FONT_*）同一刷新路径：立即重算条宽，
-                    // 下一 dirty tick 重绘条与溢出面板。
-                    self.mark_dirty();
-                    self.layout_and_resize();
+                match id {
+                    MID_DEV_ACT_HIDE => self.hide_device(&addr),
+                    MID_DEV_ACT_RENAME => self.rename_device(&addr, &original),
+                    _ => {
+                        let value = match id {
+                            MID_DEV_ACT_LOW_MUTE => Some(0u8),
+                            MID_DEV_ACT_LOW_GLOBAL => None,
+                            MID_DEV_ACT_LOW10 => Some(10),
+                            MID_DEV_ACT_LOW20 => Some(20),
+                            _ => Some(30),
+                        };
+                        let changed = {
+                            let mut cfg = self.settings.lock().unwrap();
+                            cfg.set_low_alert_for(&addr, value)
+                        };
+                        if changed {
+                            self.persist_settings();
+                        }
+                    }
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 重命名一台设备（「重命名设备」子菜单与条上右键小菜单共用）。
+    ///
+    /// 所有 settings 读取都在弹窗前完成并释放锁：对话框跑嵌套消息循环，
+    /// 期间定时器会经 paint / process_dirty 再次锁 settings，
+    /// std Mutex 不可重入 —— 持锁弹窗必死锁。
+    fn rename_device(&self, addr: &str, original: &str) {
+        let current = self
+            .settings
+            .lock()
+            .unwrap()
+            .custom_name(addr)
+            .map(|s| s.to_string());
+        let owner = unsafe { GetAncestor(self.hwnd(), GA_ROOT) };
+        let dpi = unsafe { GetDpiForWindow(owner) };
+        let alias = match crate::rename::prompt(owner, dpi as i32, original, current.as_deref()) {
+            crate::rename::RenameResult::Cancelled => return,
+            crate::rename::RenameResult::Set(name) => name,
+            crate::rename::RenameResult::Reset => String::new(),
+        };
+        let changed = {
+            let mut cfg = self.settings.lock().unwrap();
+            cfg.set_custom_name(addr, &alias)
+        };
+        if changed {
+            self.persist_settings();
+            // 与改字号（MID_FONT_*）同一刷新路径：立即重算条宽，
+            // 下一 dirty tick 重绘条与溢出面板。
+            self.mark_dirty();
+            self.layout_and_resize();
+        }
+    }
+
+    /// 客户区 x 坐标命中了第几台设备（用绘制时记录的 cells 热区）。
+    /// cells 只在有设备时才有内容，且两种形态（文字/图标）都会填。
+    fn device_index_at(&self, x: i32) -> Option<usize> {
+        // 先取设备数再锁 cells：避免"持 cells 锁时又去锁 layout"的嵌套顺序。
+        let n = self.cached_layout().devices.len();
+        let cells = self.cells.lock().unwrap();
+        cell_index_at(&cells, n, x)
+    }
+
+    /// 条上右键命中某台设备时弹的小菜单：隐藏 / 改名 / 单独的低电量阈值。
+    ///
+    /// 为什么值得单独做一个菜单：设备一多，"隐藏这一台"要进
+    /// 设备 ▸ 数第 N 项；而"耳机 20% 该提醒、鼠标 5% 才提醒"这种需求
+    /// 只有按设备设阈值才表达得出来。
+    /// 面板客户区 y 命中了第几行（与 paint_panel 的行几何严格对应：
+    /// `y = st(PANEL_PAD) + i * st(PANEL_ROW_H)`）。
+    /// 把一台设备从条上隐藏（面板点行、条上小菜单共用）。
+    fn hide_device(&self, address: &str) {
+        {
+            let mut cfg = self.settings.lock().unwrap();
+            cfg.set_shown(address, false);
+        }
+        self.persist_settings();
+        self.mark_dirty();
+        self.layout_and_resize();
+    }
+
+    fn show_device_menu(&self, idx: usize) {
+        let dev = self.cached_layout().devices.get(idx).cloned();
+        let Some(dev) = dev else { return };
+        // 菜单里显示"当前生效名"（有别名用别名），并保留系统原名做重命名提示。
+        let (shown_name, original) = {
+            let cfg = self.settings.lock().unwrap();
+            (
+                cfg.custom_name(&dev.address).unwrap_or(&dev.name).to_string(),
+                dev.name.clone(),
+            )
+        };
+        *self.device_menu_target.lock().unwrap() = Some((dev.address.clone(), original));
+
+        unsafe {
+            let Ok(root) = CreatePopupMenu() else { return };
+            let Ok(m_low) = CreatePopupMenu() else {
+                let _ = DestroyMenu(root);
+                return;
+            };
+            let mut keep: Vec<Vec<u16>> = Vec::new();
+
+            // 勾选按**存储状态**判断（而不是生效值）：没存过 = 跟随全局，
+            // 存 0 = 不提醒，存 v = v。三者互斥，不会出现两个勾。
+            let stored = {
+                let cfg = self.settings.lock().unwrap();
+                cfg.device_low_alert
+                    .get(&dev.address.to_lowercase())
+                    .copied()
+            };
+            for (id, label, value) in [
+                (MID_DEV_ACT_LOW_MUTE, "不提醒", Some(0u8)),
+                (MID_DEV_ACT_LOW_GLOBAL, "跟随全局", None),
+                (MID_DEV_ACT_LOW10, "10%", Some(10)),
+                (MID_DEV_ACT_LOW20, "20%", Some(20)),
+                (MID_DEV_ACT_LOW30, "30%", Some(30)),
+            ] {
+                let flags = if stored == value {
+                    MENU_ITEM_FLAGS(MF_STRING.0 | MF_CHECKED.0)
+                } else {
+                    MENU_ITEM_FLAGS(MF_STRING.0)
+                };
+                append_flags(m_low, flags, id, label, &mut keep);
+            }
+            append_flags(
+                root,
+                MENU_ITEM_FLAGS(MF_STRING.0),
+                MID_DEV_ACT_HIDE,
+                &format!("隐藏「{shown_name}」"),
+                &mut keep,
+            );
+            append_flags(
+                root,
+                MENU_ITEM_FLAGS(MF_STRING.0),
+                MID_DEV_ACT_RENAME,
+                "重命名…",
+                &mut keep,
+            );
+            let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
+            append_popup(root, m_low, w!("低电量提醒"));
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let root_hwnd = GetAncestor(self.hwnd(), GA_ROOT);
+            if !root_hwnd.0.is_null() {
+                let _ = SetForegroundWindow(root_hwnd);
+            }
+            let ret = TrackPopupMenu(
+                root,
+                TRACK_POPUP_MENU_FLAGS(TPM_RIGHTBUTTON.0 | TPM_RETURNCMD.0),
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd(),
+                None,
+            );
+            let _ = DestroyMenu(root);
+            let _ = keep;
+            let _ = PostMessageW(self.hwnd(), WM_NULL, WPARAM(0), LPARAM(0));
+            if ret.0 != 0 {
+                self.on_command(ret.0 as usize);
+            }
         }
     }
 
@@ -2293,7 +2457,27 @@ impl App {
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
-            WM_LBUTTONUP | WM_RBUTTONUP | WM_KILLFOCUS => {
+            // 面板拿得到前台（show_panel 里有 SetForegroundWindow），所以 Esc 能到。
+            WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
+                self.hide_panel();
+                LRESULT(0)
+            }
+            // 点某一行 = 隐藏那台设备（以前这个面板只能看，点哪儿都只是关掉）。
+            WM_LBUTTONUP => {
+                let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                // 一次性取行列表：分成"取索引"和"按索引取设备"两步的话，
+                // 中间若有轮询刷新，就可能隐藏到另一台设备。
+                let m = self.metrics();
+                let rows = self.panel_devices();
+                let hit = row_index_at(y, m.st(PANEL_PAD), m.st(PANEL_ROW_H), rows.len());
+                let addr = hit.and_then(|i| rows.get(i)).map(|d| d.address.clone());
+                self.hide_panel();
+                if let Some(addr) = addr {
+                    self.hide_device(&addr);
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP | WM_KILLFOCUS => {
                 self.hide_panel();
                 LRESULT(0)
             }
@@ -2653,8 +2837,14 @@ impl App {
                 let code = (lparam.0 & 0xFFFF) as u32;
                 match code {
                     0x0203 => {} // WM_LBUTTONDBLCLK
-                    0x0201 => self.on_command(MID_TOGGLE),
-                    0x0205 => self.show_menu(),
+                    0x0201 => self.on_command(MID_TOGGLE), // WM_LBUTTONDOWN
+                    0x0205 => self.show_menu(),            // WM_RBUTTONUP
+                    // 键盘激活托盘图标（Win+B 聚焦后回车/空格/菜单键）。
+                    // 之前只认鼠标消息，纯键盘用户完全打不开菜单。
+                    // 注意只接 NIN_KEYSELECT(0x0401)：NIN_SELECT(0x0400) 鼠标单击
+                    // 也会发，接上就会和上面的 0x0201 一起"切换显隐 + 弹菜单"。
+                    0x0401 => self.show_menu(),
+                    0x007B => self.show_menu(),          // WM_CONTEXTMENU
                     _ => {}
                 }
                 LRESULT(0)
@@ -2672,6 +2862,18 @@ impl App {
             }
             WM_RBUTTONUP => {
                 self.hide_tip();
+                // 点在某一台设备上 → 直接给这台设备开小菜单（隐藏/改名/阈值），
+                // 不必再钻进「设备」子菜单数第几项。点在空白处仍是全局菜单。
+                let x = (lparam.0 & 0xFFFF) as u16 as i32;
+                match self.device_index_at(x) {
+                    Some(idx) => self.show_device_menu(idx),
+                    None => self.show_menu(),
+                }
+                LRESULT(0)
+            }
+            // 菜单键 / Shift+F10：条自己从不抢焦点，但悬停/点击后仍可能收到。
+            WM_CONTEXTMENU => {
+                self.hide_tip();
                 self.show_menu();
                 LRESULT(0)
             }
@@ -2688,6 +2890,15 @@ impl App {
             // Explorer recreates the taskbar (restart / crash / DPI change):
             // re-run the embed self-heal so we become a child of the NEW
             // Shell_TrayWnd.
+            // 第二次启动（用户又双击了一次）：把菜单弹出来，当作"我已经在这里"。
+            msg if {
+                let id = self.wm_activate.load(Ordering::Relaxed);
+                id != 0 && msg == id
+            } =>
+            {
+                self.show_menu();
+                LRESULT(0)
+            }
             msg if {
                 let id = self.wm_taskbar_created.load(Ordering::Relaxed);
                 id != 0 && msg == id
@@ -3092,10 +3303,30 @@ fn raw_input_device_path(lparam: LPARAM) -> String {
 
 // ---------------------------------------------------------------------------
 // Pure policy tests — embedding / destroy decisions without any real window.
+/// 客户区 x 落在第几个热区里（热区是 [left, right) 半开区间）。
+/// `count` 是当前设备数：热区可能比设备多一条（旧的 "+n"），越界一律不认。
+fn cell_index_at(cells: &[(i32, i32)], count: usize, x: i32) -> Option<usize> {
+    cells
+        .iter()
+        .position(|(l, r)| x >= *l && x < *r)
+        .filter(|i| *i < count)
+}
+
+/// 面板里 y 落在第几行设备上。行几何与 paint_panel 一致：
+/// 顶部 `pad` 是内边距，之后每行 `row_h`；落进底部内边距不算任何行。
+fn row_index_at(y: i32, pad: i32, row_h: i32, rows: usize) -> Option<usize> {
+    if y < pad || row_h <= 0 || rows == 0 {
+        return None;
+    }
+    let idx = ((y - pad) / row_h) as usize;
+    (idx < rows).then_some(idx)
+}
+
 #[cfg(test)]
 mod policy_tests {
     use super::{
-        FONT_PRESETS, StripVisibility, should_schedule_rebuild_after_destroy, strip_visibility,
+        FONT_PRESETS, StripVisibility, cell_index_at, row_index_at,
+        should_schedule_rebuild_after_destroy, strip_visibility,
     };
     use crate::settings::{MAX_TEXT_PCT, MIN_TEXT_PCT};
 
@@ -3152,5 +3383,37 @@ mod policy_tests {
                 .any(|(_, p)| *p == crate::settings::DEFAULT_TEXT_PCT),
             "必须有默认档"
         );
+    }
+
+    // ---- 命中测试（条上右键 / 面板点行）----
+
+    #[test]
+    fn cell_hit_test_is_half_open_and_clipped_to_device_count() {
+        let cells = [(0, 40), (46, 100)];
+        assert_eq!(cell_index_at(&cells, 2, 0), Some(0));
+        assert_eq!(cell_index_at(&cells, 2, 39), Some(0));
+        assert_eq!(cell_index_at(&cells, 2, 40), None, "右边界是开区间");
+        assert_eq!(cell_index_at(&cells, 2, 47), Some(1));
+        assert_eq!(cell_index_at(&cells, 2, 100), None);
+        // 热区比设备多（历史遗留）：越界索引必须被丢掉
+        assert_eq!(cell_index_at(&cells, 1, 60), None);
+        assert_eq!(cell_index_at(&[], 0, 5), None);
+    }
+
+    #[test]
+    fn panel_row_hit_test_matches_paint_geometry() {
+        // pad=10, row_h=26：第 0 行 10..36，第 1 行 36..62
+        assert_eq!(row_index_at(10, 10, 26, 3), Some(0));
+        assert_eq!(row_index_at(35, 10, 26, 3), Some(0));
+        assert_eq!(row_index_at(36, 10, 26, 3), Some(1));
+        assert_eq!(row_index_at(61, 10, 26, 3), Some(1));
+        assert_eq!(row_index_at(62, 10, 26, 3), Some(2));
+        // 顶部内边距
+        assert_eq!(row_index_at(9, 10, 26, 3), None);
+        // 底部内边距（3 行之后）
+        assert_eq!(row_index_at(90, 10, 26, 3), None);
+        // 退化输入
+        assert_eq!(row_index_at(20, 10, 0, 3), None);
+        assert_eq!(row_index_at(20, 10, 26, 0), None);
     }
 }

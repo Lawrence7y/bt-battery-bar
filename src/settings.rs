@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::model::Device;
 
 /// 记住的设备上限（超出后淘汰最旧的）。
-const MAX_KNOWN_DEVICES: usize = 40;
+/// `pub` 是因为设备菜单也用它当条目上限 —— 两个上限必须一致，
+/// 否则会出现"记住了但菜单里管不了"的设备。
+pub const MAX_KNOWN_DEVICES: usize = 40;
 
 /// 条内文字基准百分比（100 = 96 DPI 下的设计值）。
 pub const DEFAULT_TEXT_PCT: u32 = 100;
@@ -68,6 +70,10 @@ pub struct Settings {
     /// known_devices 有 40 台淘汰逻辑，用户手动改的名字不能跟着被淘汰。
     /// 旧 settings.json 缺此字段时由 #[serde(default)] 落到空表。
     pub custom_names: HashMap<String, String>,
+    /// 地址（小写）→ 该设备单独的低电量阈值。值 `0` = 该设备不提醒；
+    /// 缺键 = 跟随全局 `low_battery_alert`。与 custom_names 同理：不进
+    /// known_devices，不会被 40 台淘汰逻辑带走。
+    pub device_low_alert: HashMap<String, u8>,
     /// 条的形态："text" = 文字（状态点 + 设备名 + 电量），
     /// "glyph" = 图标（迷你电池字形 + 电量，设备名靠悬停提示）。
     pub strip_style: String,
@@ -90,6 +96,7 @@ impl Default for Settings {
             strip_side: "right".into(),
             text_pct: DEFAULT_TEXT_PCT,
             custom_names: HashMap::new(),
+            device_low_alert: HashMap::new(),
             strip_style: STYLE_TEXT.into(),
         }
     }
@@ -223,6 +230,35 @@ impl Settings {
         }
         self.custom_names.insert(key, alias.to_string());
         true
+    }
+
+    /// 该设备生效的低电量阈值。`None` = 不提醒。
+    ///
+    /// 优先级：全局开关关闭 → 永远不提醒；设备级值 0 → 该设备不提醒；
+    /// 设备级有值 → 用它；否则回落到全局阈值。
+    pub fn low_alert_for(&self, address: &str) -> Option<u8> {
+        if !self.notify_low {
+            return None;
+        }
+        let per_device = self.device_low_alert.get(&address.to_lowercase()).copied();
+        match per_device {
+            Some(0) => None,                      // 0 = 该设备静音
+            Some(threshold) => Some(threshold),   // 设备级阈值
+            None => Some(self.low_battery_alert), // 跟随全局
+        }
+    }
+
+    /// 设置设备级阈值：`Some(v)` 写入（0 = 该设备静音），`None` 删除 → 跟随全局。
+    /// 返回是否真的发生了变化（只有变化才需要写盘）。
+    pub fn set_low_alert_for(&mut self, address: &str, value: Option<u8>) -> bool {
+        let key = address.to_lowercase();
+        let Some(threshold) = value else {
+            return self.device_low_alert.remove(&key).is_some();
+        };
+        match self.device_low_alert.insert(key, threshold) {
+            Some(previous) => previous != threshold,
+            None => true,
+        }
     }
 
     /// 把自定义名套用到显示列表（**条与溢出面板的唯一收口点**）。
@@ -667,6 +703,63 @@ mod tests {
         std::fs::create_dir_all(&dir)
             .unwrap_or_else(|e| panic!("create temp dir {}: {e}", dir.display()));
         dir
+    }
+
+    #[test]
+    fn per_device_threshold_falls_back_to_global() {
+        let s = Settings::default();
+        assert_eq!(s.low_alert_for("bt:a"), Some(20));
+        let mut s = s;
+        s.low_battery_alert = 30;
+        assert_eq!(s.low_alert_for("bt:a"), Some(30));
+    }
+
+    #[test]
+    fn per_device_threshold_overrides_and_is_case_insensitive() {
+        let mut s = Settings::default();
+        assert!(s.set_low_alert_for("AB:CD", Some(10)));
+        assert_eq!(s.low_alert_for("ab:cd"), Some(10));
+        // 重复设置同一个值不算变化（避免无谓写盘）
+        assert!(!s.set_low_alert_for("ab:cd", Some(10)));
+        assert!(s.set_low_alert_for("ab:cd", Some(30)));
+        assert_eq!(s.low_alert_for("AB:CD"), Some(30));
+    }
+
+    #[test]
+    fn per_device_threshold_zero_mutes_that_device_only() {
+        let mut s = Settings::default();
+        s.set_low_alert_for("bt:a", Some(0));
+        assert_eq!(s.low_alert_for("bt:a"), None);
+        assert_eq!(s.low_alert_for("bt:b"), Some(20), "其它设备不受影响");
+    }
+
+    #[test]
+    fn per_device_threshold_none_restores_global() {
+        let mut s = Settings::default();
+        s.set_low_alert_for("bt:a", Some(10));
+        assert!(s.set_low_alert_for("bt:a", None));
+        assert_eq!(s.low_alert_for("bt:a"), Some(20));
+        assert!(!s.set_low_alert_for("bt:a", None), "已经跟随全局，再删不算变化");
+    }
+
+    #[test]
+    fn global_notify_switch_wins_over_per_device_value() {
+        let mut s = Settings::default();
+        s.set_low_alert_for("bt:a", Some(30));
+        s.notify_low = false;
+        assert_eq!(s.low_alert_for("bt:a"), None);
+    }
+
+    #[test]
+    fn device_low_alert_serde_roundtrip_and_legacy_json() {
+        let mut s = Settings::default();
+        s.set_low_alert_for("bt:a", Some(10));
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.low_alert_for("bt:a"), Some(10));
+        // 旧 settings.json 没有这个字段 → 空表，回落全局
+        let legacy: Settings = serde_json::from_str(r#"{"low_battery_alert":30}"#).unwrap();
+        assert!(legacy.device_low_alert.is_empty());
+        assert_eq!(legacy.low_alert_for("bt:a"), Some(30));
     }
 
     /// 损坏的 settings.json 必须被改名备份，而不是被下一次 save() 默默覆盖。
