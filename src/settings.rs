@@ -104,9 +104,30 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let p = Self::path();
-        let mut cfg = match std::fs::read_to_string(&p) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Self::load_from(&Self::path())
+    }
+
+    /// 从指定路径加载（`load()` 的实际实现，便于测试）。
+    ///
+    /// 解析失败时**把现场文件改名备份**再回默认值：settings.json 是用户可手改的，
+    /// 一个多余的逗号就会让别名 / 隐藏列表 / 字号全部落到默认值，
+    /// 而后续 `rebuild_snapshot()` 里的 `save()` 会把损坏内容直接覆盖掉，
+    /// 用户再无恢复可能。改名后至少还能手工找回。
+    fn load_from(path: &std::path::Path) -> Self {
+        let mut cfg = match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let backup = path.with_extension("json.corrupt");
+                    let moved = std::fs::rename(path, &backup).is_ok();
+                    crate::dblog::log(&format!(
+                        "settings: parse failed ({e}); backup {} -> {}",
+                        if moved { "written" } else { "FAILED" },
+                        backup.display()
+                    ));
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         };
         // TopMost was removed: the strip embeds into the taskbar and must
@@ -272,7 +293,14 @@ impl Settings {
             })
             .collect();
         for k in &self.known_devices {
-            if k.address.to_ascii_uppercase().contains("0C45:8006") {
+            // 旧版本把「前行者 X87」的 USB 有线口（PID 8006）当成一台独立设备存进了
+            // known_devices；`hid::merge_x87_rows` 现在把有线口归一化到 2.4G 的地址上，
+            // 因此这条历史记录永远不会有对应的 live 设备，必须从设置列表里滤掉，
+            // 否则用户会看到一个永远「离线」、勾选也毫无效果的幽灵条目。
+            if k.address
+                .to_ascii_uppercase()
+                .contains(crate::hid::X87_WIRED_PID_MARKER)
+            {
                 continue;
             }
             if rows
@@ -458,8 +486,10 @@ mod tests {
     fn strip_side_defaults_right_and_roundtrips() {
         let s = Settings::default();
         assert!(!s.dock_left());
-        let mut left = Settings::default();
-        left.strip_side = "left".into();
+        let left = Settings {
+            strip_side: "left".into(),
+            ..Settings::default()
+        };
         assert!(left.dock_left());
         let json = serde_json::to_string(&left).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
@@ -620,5 +650,72 @@ mod tests {
         // 旧 settings.json 缺 custom_names 字段 → 默认空表
         let legacy: Settings = serde_json::from_str(r#"{"poll_seconds":30}"#).unwrap();
         assert!(legacy.custom_names.is_empty());
+    }
+
+    /// 测试用独立临时目录（进程 id 隔离，避免并发测试互相踩）。
+    ///
+    /// 基目录用**测试可执行文件所在目录**（`target\debug\deps`）而不是 `%TEMP%`：
+    /// 那里一定是可写的（cargo 刚把本 exe 写到那里），也不会把临时文件
+    /// 留在用户目录；`target/` 本来就不入库。
+    fn temp_dir(tag: &str) -> PathBuf {
+        let base = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("btbb-test-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)
+            .unwrap_or_else(|e| panic!("create temp dir {}: {e}", dir.display()));
+        dir
+    }
+
+    /// 损坏的 settings.json 必须被改名备份，而不是被下一次 save() 默默覆盖。
+    #[test]
+    fn corrupt_settings_file_is_moved_aside_not_overwritten() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{ not json, oops").unwrap();
+
+        let cfg = Settings::load_from(&path);
+
+        assert_eq!(cfg.poll_seconds, Settings::default().poll_seconds);
+        assert!(!path.exists(), "损坏文件必须被移走，不能留在原处等被覆盖");
+        let backup = path.with_extension("json.corrupt");
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "{ not json, oops",
+            "备份必须保留原始字节"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_settings_file_survives_load_from() {
+        let dir = temp_dir("valid");
+        let path = dir.join("settings.json");
+        let mut s = Settings {
+            poll_seconds: 30,
+            ..Settings::default()
+        };
+        s.set_custom_name("bt:h", "耳机");
+        std::fs::write(&path, serde_json::to_string(&s).unwrap()).unwrap();
+
+        let back = Settings::load_from(&path);
+
+        assert_eq!(back.poll_seconds, 30);
+        assert_eq!(back.custom_name("bt:h"), Some("耳机"));
+        assert!(!path.with_extension("json.corrupt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 缺文件不应产生备份（首次启动的正常路径）。
+    #[test]
+    fn missing_settings_file_is_not_an_error() {
+        let dir = temp_dir("missing");
+        let path = dir.join("settings.json");
+        let cfg = Settings::load_from(&path);
+        assert_eq!(cfg.poll_seconds, Settings::default().poll_seconds);
+        assert!(!dir.join("settings.json.corrupt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

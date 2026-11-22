@@ -2,6 +2,9 @@
 name = "bt-battery-bar"
 version = "0.1.3"
 edition = "2024"
+# edition 2024 要求 1.85；显式声明后旧工具链会给出可读的报错，
+# 而不是一堆语法错误（README 也告诉用户需要 1.85+）。
+rust-version = "1.85"
 description = "轻量级 Windows 任务栏蓝牙设备电量显示条（Rust / 原生 Win32 + WinRT GATT）"
 license = "MIT"
 

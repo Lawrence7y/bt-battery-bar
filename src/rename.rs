@@ -6,6 +6,12 @@
 //! 纯 UI 模块：不读写 settings，结果交回 `App::on_command` 处理。
 #![allow(unsafe_op_in_unsafe_fn)]
 
+// `unsafe_op_in_unsafe_fn`（edition 2024 默认 warn）在这里被有意整体关闭：
+// 本模块的 `unsafe fn` 都是"整个函数体就是一层 raw Win32 调用"的薄封装，
+// 逐个操作加 `unsafe {}` 不会带来任何额外保证，只会在每个函数里再套一层。
+// 代价是**新增**的 unsafe 操作不会在 review 里高亮，因此新代码请优先写成
+// 安全函数 + 内部最小 `unsafe {}`（`draw.rs` / `winsys.rs` 就是这种写法）。
+
 use windows::Win32::Foundation::{COLORREF, BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DEFAULT_GUI_FONT, DeleteObject, FillRect, GetStockObject, HBRUSH, HDC,

@@ -49,7 +49,7 @@ pub fn build_req(short: bool, dev: u8, feat: u8, func: u8, params: &[u8]) -> Vec
 }
 
 /// Extract the payload (bytes 4..) of a matching HID++ response frame.
-pub fn parse_resp<'a>(buf: &'a [u8], dev: u8, feat: u8, func: u8) -> Option<&'a [u8]> {
+pub fn parse_resp(buf: &[u8], dev: u8, feat: u8, func: u8) -> Option<&[u8]> {
     if buf.len() < 5 {
         return None;
     }

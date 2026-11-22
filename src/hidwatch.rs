@@ -114,10 +114,7 @@ fn supervisor(
                     raw.push(old.clone());
                     continue;
                 }
-                match probe_one(path, false) {
-                    Ok(Some(d)) => raw.push(d),
-                    _ => {}
-                }
+                if let Ok(Some(d)) = probe_one(path, false) { raw.push(d) }
             }
         }
         children.retain(|path, child_stop| {
@@ -303,8 +300,10 @@ fn watch_sonix(
     let mut last_poke = Instant::now() - Duration::from_secs(30);
     let mut last_pct: Option<u8> = None;
     while !stopped(parent_stop, child_stop) {
-        let mut ov = OVERLAPPED::default();
-        ov.hEvent = event;
+        let mut ov = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
         let mut buf = vec![0u8; in_len];
         let pending = unsafe {
             match ReadFile(
@@ -482,12 +481,9 @@ fn watch_compx(
 ) {
     while !stopped(parent_stop, child_stop) {
         let got = unsafe { query_compx_battery(handle, d.input_len, d.output_len) };
-        match got {
-            Ok((pct, _)) => {
-                note_live_battery(d.vid, d.pid, pct);
-                publish(last_raw, on_update);
-            }
-            Err(_) => {}
+        if let Ok((pct, _)) = got {
+            note_live_battery(d.vid, d.pid, pct);
+            publish(last_raw, on_update);
         }
         let start = Instant::now();
         while start.elapsed() < COMPX_PERIOD && !stopped(parent_stop, child_stop) {

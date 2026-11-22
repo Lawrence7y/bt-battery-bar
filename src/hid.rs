@@ -1,5 +1,11 @@
 //! HID (2.4G/USB receiver) battery layer.
 #![allow(unsafe_op_in_unsafe_fn)]
+
+// `unsafe_op_in_unsafe_fn`（edition 2024 默认 warn）在这里被有意整体关闭：
+// 本模块的 `unsafe fn` 都是"整个函数体就是一层 raw Win32 调用"的薄封装，
+// 逐个操作加 `unsafe {}` 不会带来任何额外保证，只会在每个函数里再套一层。
+// 代价是**新增**的 unsafe 操作不会在 review 里高亮，因此新代码请优先写成
+// 安全函数 + 内部最小 `unsafe {}`（`draw.rs` / `winsys.rs` 就是这种写法）。
 //!
 //! Windows exposes 2.4G dongles as USB HID collections. The keyboard/mouse
 //! collections are opened exclusively by kbdhid/mouhid, so we:
@@ -54,7 +60,12 @@ const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 /// polls that consume the queued packet and then see an empty HID buffer.
 const SONIX_LINK_TTL: Duration = Duration::from_secs(90);
 
-static BATTERY_CACHE: LazyLock<Mutex<HashMap<(u16, u16), (u8, Instant)>>> =
+/// (VID, PID) 维度的电量缓存：值为 (百分比, 写入时刻)。
+/// 抽成别名只是因为 `LazyLock<Mutex<HashMap<(u16, u16), (u8, Instant)>>>`
+/// 在签名里太长，三处静态变量各写一遍难读。
+type VidPidBatteryCache = HashMap<(u16, u16), (u8, Instant)>;
+
+static BATTERY_CACHE: LazyLock<Mutex<VidPidBatteryCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static LIVE_LINKS: LazyLock<Mutex<HashMap<(u16, u16), LiveLink>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -201,8 +212,10 @@ pub(crate) fn list_hid_paths() -> Vec<String> {
         };
         let mut i: u32 = 0;
         loop {
-            let mut ifdata = SP_DEVICE_INTERFACE_DATA::default();
-            ifdata.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            let mut ifdata = SP_DEVICE_INTERFACE_DATA {
+                cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                ..Default::default()
+            };
             if SetupDiEnumDeviceInterfaces(hdev, None, &guid, i, &mut ifdata).is_err() {
                 break;
             }
@@ -573,7 +586,7 @@ pub fn via_probe() {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1600);
                 while printed < 3 && std::time::Instant::now() < deadline {
                     let remain = deadline.saturating_duration_since(std::time::Instant::now());
-                    let ms = remain.as_millis().min(800).max(1) as u32;
+                    let ms = remain.as_millis().clamp(1, 800) as u32;
                     match overlapped_read(handle, in_len, ms) {
                         Ok(buf) => {
                             if buf.iter().any(|&b| b != 0) {
@@ -836,34 +849,28 @@ pub fn scan() {
                 for cmd in 0u8..=0x20 {
                     let mut pkt = vec![0u8; out_len];
                     pkt[1] = cmd;
-                    match hid_write_then_read(handle, &pkt, in_len, 280, true) {
-                        Ok(buf) => {
-                            if parse_sonix_battery(&buf).is_some() || buf.iter().any(|&b| b != 0) {
-                                println!(
-                                    "  cmd[1]={cmd:02X} batt={:?} {}",
-                                    parse_sonix_battery(&buf),
-                                    to_hex(&buf)
-                                );
-                            }
+                    if let Ok(buf) = hid_write_then_read(handle, &pkt, in_len, 280, true) {
+                        if parse_sonix_battery(&buf).is_some() || buf.iter().any(|&b| b != 0) {
+                            println!(
+                                "  cmd[1]={cmd:02X} batt={:?} {}",
+                                parse_sonix_battery(&buf),
+                                to_hex(&buf)
+                            );
                         }
-                        Err(_) => {}
                     }
                 }
                 if out_len >= 1 {
                     for cmd in 0u8..=0x10 {
                         let mut pkt = vec![0u8; out_len];
                         pkt[0] = cmd;
-                        match hid_write_then_read(handle, &pkt, in_len, 280, true) {
-                            Ok(buf) => {
-                                if buf.iter().any(|&b| b != 0) {
-                                    println!(
-                                        "  rid={cmd:02X} batt={:?} {}",
-                                        parse_sonix_battery(&buf),
-                                        to_hex(&buf)
-                                    );
-                                }
+                        if let Ok(buf) = hid_write_then_read(handle, &pkt, in_len, 280, true) {
+                            if buf.iter().any(|&b| b != 0) {
+                                println!(
+                                    "  rid={cmd:02X} batt={:?} {}",
+                                    parse_sonix_battery(&buf),
+                                    to_hex(&buf)
+                                );
                             }
-                            Err(_) => {}
                         }
                     }
                 }
@@ -892,6 +899,9 @@ fn qmk_cmd(total_len: usize, cmd: u8, extra: &[u8]) -> Vec<u8> {
     r
 }
 
+/// 先用 SetOutputReport 还是先试 WriteFile 是**有意义的**：部分 2.4G 接收器只认其中一种，
+/// 顺序影响是否会在不支持的通道上先拿一个错误。两个分支看着一样，但短路顺序相反。
+#[allow(clippy::if_same_then_else)]
 unsafe fn hid_write_then_read(
     handle: HANDLE,
     out_buf: &[u8],
@@ -926,8 +936,10 @@ unsafe fn hid_transact(
     timeout_ms: u32,
 ) -> Result<Vec<u8>, String> {
     let event = CreateEventW(None, false, false, PCWSTR::null()).map_err(|e| e.to_string())?;
-    let mut ov = OVERLAPPED::default();
-    ov.hEvent = event;
+    let mut ov = OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
     let mut buf = vec![0u8; in_len.max(1)];
     let read_res = ReadFile(
         handle,
@@ -1119,8 +1131,8 @@ pub fn display_name_for(vid: u16, pid: u16, product: &str, kind: &str) -> String
 pub fn emit_kinds(vid: u16, members: &[(u16, u16)]) -> Vec<&'static str> {
     let kinds = receiver_kinds(members);
     match vid {
-        0x373B if kinds.iter().any(|k| *k == "Mouse") => vec!["Mouse"],
-        0x0C45 if kinds.iter().any(|k| *k == "Keyboard") => vec!["Keyboard"],
+        0x373B if kinds.contains(&"Mouse") => vec!["Mouse"],
+        0x0C45 if kinds.contains(&"Keyboard") => vec!["Keyboard"],
         _ => kinds,
     }
 }
@@ -1377,6 +1389,14 @@ fn collections_to_devices(raw: &[HidDevice]) -> Vec<Device> {
     out
 }
 
+/// 「前行者 X87」三模键盘 USB 有线口的 PID 标记（其 2.4G 口是 FEFE）。
+/// 有线与 2.4G 是同一台键盘，`merge_x87_rows` 把两者归一化到下面的规范地址，
+/// 因此 known_devices 里遗留的有线地址永远不会有对应的 live 设备，
+/// 需要据此从设置列表里过滤（见 `Settings::rows_for_settings`）。
+pub const X87_WIRED_PID_MARKER: &str = "0C45:8006";
+/// 该键盘归一化后的规范地址：一个勾选即可同时覆盖有线与 2.4G 两种连接。
+const X87_CANONICAL_ADDR: &str = "hid:0C45:FEFE:Keyboard";
+
 /// USB cable (PID 8006) and 2.4G dongle (PID FEFE) are the same keyboard.
 /// Always keep the dongle address so one settings checkbox covers both links.
 fn merge_x87_rows(devs: Vec<Device>) -> Vec<Device> {
@@ -1385,7 +1405,7 @@ fn merge_x87_rows(devs: Vec<Device>) -> Vec<Device> {
     let mut rest = Vec::new();
     for d in devs {
         let a = d.address.to_ascii_uppercase();
-        if a.contains("0C45:8006") {
+        if a.contains(X87_WIRED_PID_MARKER) {
             wired = Some(d);
         } else if a.contains("0C45:FEFE") {
             dongle = Some(d);
@@ -1393,7 +1413,7 @@ fn merge_x87_rows(devs: Vec<Device>) -> Vec<Device> {
             rest.push(d);
         }
     }
-    const CANON: &str = "hid:0C45:FEFE:Keyboard";
+    const CANON: &str = X87_CANONICAL_ADDR;
     match (wired, dongle) {
         (Some(w), Some(mut rf)) => {
             rf.name = "前行者 X87 有线".into();
@@ -1543,11 +1563,9 @@ pub(crate) fn probe_one(path: &str, query: bool) -> Result<Option<HidDevice>, St
             } else if is_sonix_vid(attr.VendorID)
                 && attr.ProductID == 0xFEFE
                 && (in_len == 33 || out_len == 33)
-            {
-                if query_via_alive(handle, in_len, out_len) {
+                && query_via_alive(handle, in_len, out_len) {
                     link_up |= sonix_rf_alive(attr.VendorID, attr.ProductID, true);
                 }
-            }
         }
 
         let _ = HidD_FreePreparsedData(pp);
@@ -1578,7 +1596,7 @@ pub(crate) unsafe fn open_hid(path: &str) -> Option<(HANDLE, &'static str)> {
     let share = FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
     let flags = FILE_FLAG_OVERLAPPED;
     let modes: [(u32, &str); 2] = [
-        ((GENERIC_READ.0 | GENERIC_WRITE.0) as u32, "R/W"),
+        ((GENERIC_READ.0 | GENERIC_WRITE.0), "R/W"),
         (0u32, "ZERO"),
     ];
     for (access, tag) in modes {
@@ -1772,10 +1790,10 @@ unsafe fn query_sonix_status(
 
 pub(crate) unsafe fn query_via_alive(handle: HANDLE, input_len: u16, output_len: u16) -> bool {
     let cmd = qmk_cmd((output_len as usize).max(33), 0x01, &[]);
-    match hid_write_then_read(handle, &cmd, (input_len as usize).max(2), 600, false) {
-        Ok(buf) if looks_like_via_proto(&buf) => true,
-        _ => false,
-    }
+    matches!(
+        hid_write_then_read(handle, &cmd, (input_len as usize).max(2), 600, false),
+        Ok(buf) if looks_like_via_proto(&buf)
+    )
 }
 
 pub(crate) unsafe fn query_via_battery(
@@ -1844,8 +1862,10 @@ pub(crate) fn is_io_pending(err: &windows::core::Error) -> bool {
 
 pub(crate) unsafe fn overlapped_write(handle: HANDLE, data: &[u8]) -> Result<(), String> {
     let event = CreateEventW(None, false, false, PCWSTR::null()).map_err(|e| e.to_string())?;
-    let mut ov = OVERLAPPED::default();
-    ov.hEvent = event;
+    let mut ov = OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
     let result = WriteFile(handle, Some(data), None, Some(&mut ov as *mut _));
     let pending = match result {
         Ok(()) => false,
@@ -1871,8 +1891,10 @@ pub(crate) unsafe fn overlapped_read(
     timeout_ms: u32,
 ) -> Result<Vec<u8>, String> {
     let event = CreateEventW(None, false, false, PCWSTR::null()).map_err(|e| e.to_string())?;
-    let mut ov = OVERLAPPED::default();
-    ov.hEvent = event;
+    let mut ov = OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
     let mut buf = vec![0u8; len.max(1)];
     let result = ReadFile(handle, Some(&mut buf), None, Some(&mut ov as *mut _));
     let ok = match result {

@@ -1,6 +1,12 @@
 //! Main application: poll loop, bottom strip window, tray icon, context menu.
 #![allow(unsafe_op_in_unsafe_fn)]
 
+// `unsafe_op_in_unsafe_fn`（edition 2024 默认 warn）在这里被有意整体关闭：
+// 本模块的 `unsafe fn` 都是"整个函数体就是一层 raw Win32 调用"的薄封装，
+// 逐个操作加 `unsafe {}` 不会带来任何额外保证，只会在每个函数里再套一层。
+// 代价是**新增**的 unsafe 操作不会在 review 里高亮，因此新代码请优先写成
+// 安全函数 + 内部最小 `unsafe {}`（`draw.rs` / `winsys.rs` 就是这种写法）。
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -8,26 +14,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS,
-    ClientToScreen, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetDIBits, GetMonitorInfoW,
-    GetPixel, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PS_SOLID, PAINTSTRUCT, ROP_CODE,
-    ReleaseDC, RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    TRANSPARENT, TextOutW,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreatePen,
+    CreateSolidBrush, DIB_RGB_COLORS, ClientToScreen, DeleteDC, DeleteObject, EndPaint, FillRect,
+    GetDC, GetDIBits, GetPixel, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, PS_SOLID,
+    PAINTSTRUCT, ROP_CODE, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
-    RegSetValueExW,
-};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
@@ -37,19 +35,18 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
+    NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CheckMenuRadioItem, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW,
-    FindWindowW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetAncestor, GetClassNameW,
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetParent, GetWindowLongPtrW,
-    GetWindowRect, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsIconic,
-    IsWindowVisible, KillTimer, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, LoadCursorW,
-    MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetAncestor,
+    GetClientRect, GetCursorPos, GetMessageW, GetParent, GetWindowLongPtrW,
+    GetWindowRect, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, LoadCursorW,
+    MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
     PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOWNA, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
     SetLayeredWindowAttributes, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
@@ -63,12 +60,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::btreader;
+use crate::draw::{
+    Canvas, battery_glyph, bitmap_info_32bpp, create_font, draw_text, draw_text_soft, text_size,
+    value_text, worst_battery, write_bmp,
+};
 use crate::hid;
 use crate::hidwatch;
 use crate::icon;
 use crate::model::{Device, Snapshot};
-use crate::settings::{MAX_TEXT_PCT, MIN_TEXT_PCT, Settings};
+use crate::settings::Settings;
 use crate::theme;
+use crate::winsys::{
+    BASE_DPI, GAP_TRAY, LEFT_INSET, MIN_STRIP_WIDTH, Metrics, STRIP_HEIGHT, append_flags,
+    append_item, append_popup, checked_flag, fill_wchars, is_fullscreen_app_active,
+    max_strip_width, open_ms_settings, preset_label, set_autostart, strip_placement_in_taskbar,
+    taskbar_client_geometry,
+};
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -92,9 +99,10 @@ const RECREATE_RETRY_MS: u32 = 500;
 /// 形态=图标 时的悬停提示延时：给鼠标穿过多个设备留出时间，避免提示连闪。
 const TIP_TIMER: usize = 4;
 const TIP_DELAY_MS: u32 = 400;
-const STRIP_HEIGHT: i32 = 40; // fallback floating height (no taskbar found)
-const MIN_STRIP_HEIGHT: i32 = 24; // floor for degenerate taskbar rects
-const MIN_STRIP_WIDTH: i32 = 40; // floor when clamping the strip width
+/// 低电量提醒逐条弹出用的定时器：连弹多条气泡会互相覆盖，
+/// 但也不能在 UI 线程里 sleep 等间隔（会卡住消息循环）。
+const ALERT_TIMER: usize = 5;
+const ALERT_GAP_MS: u32 = 150;
 const MARGIN_X: i32 = 6;
 // ---- 文字形态：状态点 + 设备名 + 电量（全部为 96 DPI 设计值，经 Metrics::st 缩放）
 const DOT: i32 = 6;
@@ -106,9 +114,6 @@ const GLYPH_W: i32 = 17;
 const GLYPH_H: i32 = 10;
 const GLYPH_GAP: i32 = 6; // 字形 → 电量
 const GLYPH_DEV_GAP: i32 = 12;
-const TASKBAR_RESERVE: i32 = 200; // px reserved for tray/clock when tray not measurable
-const GAP_TRAY: i32 = 6; // gap between our strip and the tray cluster
-const LEFT_INSET: i32 = 10;
 static RAW_INPUT_LOGS: AtomicU32 = AtomicU32::new(0);
 
 // overflow "+n" affordance + full-device popup panel
@@ -154,45 +159,6 @@ const FONT_PRESETS: [(usize, u32); 4] = [
 ];
 const MAX_MENU_DEVICES: usize = 16;
 
-// ---------------------------------------------------------------------------
-/// 96 DPI（100% 缩放）下的设计值 -> 当前 DPI 的物理像素。
-///
-/// 这些常量原来是"裸像素"，但条的高度取自真实任务栏（150% 缩放时是 72px），
-/// 结果就是「72px 高的任务栏里画 16px 小字」。所有几何量都要经 `Metrics::sc()`
-/// 换算，字体高度同理（见 `App::recreate_fonts`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Metrics {
-    dpi: i32,
-    /// 用户字号百分比（100 = 设计值），菜单"字号"可调。
-    text_pct: i32,
-}
-
-impl Metrics {
-    /// 仅测试使用：生产路径一律带用户字号档（`with_text_pct`）。
-    #[cfg(test)]
-    fn new(dpi: i32) -> Self {
-        Self::with_text_pct(dpi, 100)
-    }
-    fn with_text_pct(dpi: i32, text_pct: u32) -> Self {
-        Self {
-            dpi: if dpi <= 0 { 96 } else { dpi },
-            text_pct: text_pct.clamp(MIN_TEXT_PCT, MAX_TEXT_PCT) as i32,
-        }
-    }
-    /// 只按 96 DPI 基准缩放：用于与字号无关的几何量（浮动条高度、任务栏预留、
-    /// 与托盘的间隙等）。
-    fn sc(&self, v: i32) -> i32 {
-        (v * self.dpi + 48) / 96
-    }
-    /// DPI × 用户字号百分比：用于字体、圆点、间距、内边距、面板行高等
-    /// —— 让整套排版随字号一起缩放，而不是只把字改大改小。
-    fn st(&self, v: i32) -> i32 {
-        let d = self.sc(v) * self.text_pct;
-        (d + 50) / 100
-    }
-}
-
-const BASE_DPI: i32 = 96;
 // 设计值（96 DPI 下的像素高）。16 在 150% 缩放下是 24px，用户反馈偏大，
 // 降到 13（150% 下 19.5px），并交给"字号"档位继续微调。
 const NAME_FONT_PT: i32 = 13;
@@ -261,6 +227,9 @@ pub struct App {
     tip_text: Mutex<String>,
     /// 鼠标当前压在哪个设备热区上（-1 = 不在任何设备上）。
     hover_cell: AtomicI32,
+    /// 串行化 settings 写盘：`persist_settings()` 在 settings 锁之外写文件，
+    /// 两个线程同时写会让共用临时文件互相踩（一个先 rename 走，另一个写空）。
+    save_lock: Mutex<()>,
 }
 
 /// Where the strip window currently sits, in whichever coordinate space is
@@ -355,7 +324,19 @@ impl App {
             tip_hwnd: AtomicI64::new(0),
             tip_text: Mutex::new(String::new()),
             hover_cell: AtomicI32::new(-1),
+            save_lock: Mutex::new(()),
         })
+    }
+
+    /// 把内存里的设置写到磁盘。
+    ///
+    /// 磁盘 IO 刻意放在 `settings` 锁**之外**：`LOCALAPPDATA` 被重定向到慢盘 /
+    /// 网络盘时，持锁同步写文件会卡住 UI 消息循环，也会连带阻塞轮询线程。
+    /// `save_lock` 负责串行化，避免并发写同一个临时文件。
+    fn persist_settings(&self) {
+        let snap = self.settings.lock().unwrap().clone();
+        let _writing = self.save_lock.lock().unwrap();
+        snap.save();
     }
 
     /// 当前几何/字号缩放基准。
@@ -522,11 +503,12 @@ impl App {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         let any_connected = devs.iter().any(|d| d.connected);
-        {
+        let remembered = {
             let mut cfg = self.settings.lock().unwrap();
-            if cfg.remember(&devs) {
-                cfg.save();
-            }
+            cfg.remember(&devs)
+        };
+        if remembered {
+            self.persist_settings();
         }
         self.queue_low_alerts(&devs);
         {
@@ -955,6 +937,17 @@ impl App {
                 }
             }
             *self.settings_addrs.lock().unwrap() = addrs;
+            // 设备数超过菜单上限时必须告知：否则第 17 台之后的设备既不能隐藏也不能重命名，
+            // 而菜单里看不出任何截断痕迹。
+            if rows.len() > MAX_MENU_DEVICES {
+                append_flags(
+                    m_dev,
+                    MENU_ITEM_FLAGS(MF_STRING.0 | MF_GRAYED.0),
+                    0,
+                    &format!("还有 {} 台…", rows.len() - MAX_MENU_DEVICES),
+                    &mut keep,
+                );
+            }
             let _ = AppendMenuW(m_dev, MF_SEPARATOR, 0, PCWSTR::null());
             // 「重命名设备」子菜单：条目显示当前生效名（有别名 → 别名（原名）），
             // 行数据（地址 + 系统原名）存入 rename_items 供 on_command 使用。
@@ -985,6 +978,15 @@ impl App {
                 }
             }
             *self.rename_items.lock().unwrap() = rename_items;
+            if rows.len() > MAX_MENU_DEVICES {
+                append_flags(
+                    m_rename,
+                    MENU_ITEM_FLAGS(MF_STRING.0 | MF_GRAYED.0),
+                    0,
+                    &format!("还有 {} 台…", rows.len() - MAX_MENU_DEVICES),
+                    &mut keep,
+                );
+            }
             append_popup(m_dev, m_rename, w!("重命名设备"));
             let _ = AppendMenuW(m_dev, MF_SEPARATOR, 0, PCWSTR::null());
             append_item(m_dev, MID_BT_ADD, w!("添加 / 连接蓝牙设备"), false);
@@ -1069,18 +1071,17 @@ impl App {
                 let show = {
                     let mut cfg = self.settings.lock().unwrap();
                     cfg.strip_visible = !cfg.strip_visible;
-                    let v = cfg.strip_visible;
-                    cfg.save();
-                    v
+                    cfg.strip_visible
                 };
+                self.persist_settings();
                 self.apply_strip_visible(show);
             }
             MID_POS_LEFT | MID_POS_RIGHT => {
                 {
                     let mut cfg = self.settings.lock().unwrap();
                     cfg.strip_side = if id == MID_POS_LEFT { "left" } else { "right" }.into();
-                    cfg.save();
                 }
+                self.persist_settings();
                 self.mark_dirty();
             }
             MID_REFRESH => self.request_refresh(),
@@ -1093,8 +1094,8 @@ impl App {
                 {
                     let mut cfg = self.settings.lock().unwrap();
                     cfg.text_pct = pct;
-                    cfg.save();
                 }
+                self.persist_settings();
                 self.text_pct.store(pct as i32, Ordering::Relaxed);
                 // 字号决定字体，也决定圆点/间距/胶囊宽高，因此必须重建字体并重排。
                 self.recreate_fonts();
@@ -1107,12 +1108,17 @@ impl App {
                 } else {
                     crate::settings::STYLE_TEXT
                 };
-                {
+                let style_changed = {
                     let mut cfg = self.settings.lock().unwrap();
-                    if cfg.strip_style != want {
-                        cfg.strip_style = want.into();
-                        cfg.save();
+                    if cfg.strip_style == want {
+                        false
+                    } else {
+                        cfg.strip_style = want.to_string();
+                        true
                     }
+                };
+                if style_changed {
+                    self.persist_settings();
                 }
                 self.hide_tip();
                 // 形态改变 → 条宽与内容全变：立即重排并重绘，不等下一个 tick。
@@ -1132,32 +1138,35 @@ impl App {
                 } else {
                     60
                 };
-                let mut cfg = self.settings.lock().unwrap();
-                cfg.poll_seconds = v;
-                cfg.save();
-                drop(cfg);
+                {
+                    let mut cfg = self.settings.lock().unwrap();
+                    cfg.poll_seconds = v;
+                }
+                self.persist_settings();
                 self.request_refresh();
             }
             MID_AUTOSTART => {
                 let on = {
                     let mut cfg = self.settings.lock().unwrap();
                     cfg.autostart = !cfg.autostart;
-                    let v = cfg.autostart;
-                    cfg.save();
-                    v
+                    cfg.autostart
                 };
+                self.persist_settings();
                 set_autostart(on);
             }
             MID_NOTIFY => {
-                let mut cfg = self.settings.lock().unwrap();
-                cfg.notify_low = !cfg.notify_low;
-                cfg.save();
+                {
+                    let mut cfg = self.settings.lock().unwrap();
+                    cfg.notify_low = !cfg.notify_low;
+                }
+                self.persist_settings();
             }
             MID_SHOW_OFFLINE => {
-                let mut cfg = self.settings.lock().unwrap();
-                cfg.show_offline = !cfg.show_offline;
-                cfg.save();
-                drop(cfg);
+                {
+                    let mut cfg = self.settings.lock().unwrap();
+                    cfg.show_offline = !cfg.show_offline;
+                }
+                self.persist_settings();
                 self.mark_dirty();
             }
             MID_LOW10 | MID_LOW20 | MID_LOW30 => {
@@ -1168,10 +1177,11 @@ impl App {
                 } else {
                     20
                 };
-                let mut cfg = self.settings.lock().unwrap();
-                cfg.low_battery_alert = v;
-                cfg.save();
-                drop(cfg);
+                {
+                    let mut cfg = self.settings.lock().unwrap();
+                    cfg.low_battery_alert = v;
+                }
+                self.persist_settings();
                 self.mark_dirty();
             }
             MID_BT_ADD => open_ms_settings("ms-settings:bluetooth"),
@@ -1187,10 +1197,12 @@ impl App {
                 let idx = id - MID_DEV_BASE;
                 let addrs = self.settings_addrs.lock().unwrap().clone();
                 if let Some(addr) = addrs.get(idx) {
-                    let mut cfg = self.settings.lock().unwrap();
-                    let shown = cfg.is_shown(addr);
-                    cfg.set_shown(addr, !shown);
-                    cfg.save();
+                    {
+                        let mut cfg = self.settings.lock().unwrap();
+                        let shown = cfg.is_shown(addr);
+                        cfg.set_shown(addr, !shown);
+                    }
+                    self.persist_settings();
                 }
                 self.mark_dirty();
             }
@@ -1223,13 +1235,10 @@ impl App {
                 };
                 let changed = {
                     let mut cfg = self.settings.lock().unwrap();
-                    let changed = cfg.set_custom_name(&addr, &alias);
-                    if changed {
-                        cfg.save();
-                    }
-                    changed
+                    cfg.set_custom_name(&addr, &alias)
                 };
                 if changed {
+                    self.persist_settings();
                     // 与改字号（MID_FONT_*）同一刷新路径：立即重算条宽，
                     // 下一 dirty tick 重绘条与溢出面板。
                     self.mark_dirty();
@@ -1260,6 +1269,7 @@ impl App {
     /// - 任务栏是 Direct2D/DWM 画的，它自己的 GDI DC 内容并不可靠（实测读到纯白），
     ///   拿它当色键会让明暗判断和抗锯齿边缘全错；
     /// - `GetDC(NULL)` 读到的是屏幕上的合成结果，半透明任务栏 + 壁纸都算进去了。
+    ///
     /// 取样点必须落在我们自己窗口外面，否则读到的是条上一轮画的内容。
     /// 优先取右侧那 6px 的任务栏留白（GAP_TRAY，一定是干净底色），再退到左侧。
     fn sample_backdrop(&self) -> Option<theme::Rgb> {
@@ -1797,17 +1807,7 @@ impl App {
             // 32bpp top-down DIB：同一块内存既给 GDI 画抗锯齿文字，也让我们直接
             // 写像素画抗锯齿图形（GDI 的 Ellipse / RoundRect 都是硬边的）。
             let md = CreateCompatibleDC(hdc);
-            let mut bi = BITMAPINFOHEADER::default();
-            bi.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bi.biWidth = w;
-            bi.biHeight = -h; // top-down
-            bi.biPlanes = 1;
-            bi.biBitCount = 32;
-            bi.biCompression = BI_RGB.0;
-            let bmi = BITMAPINFO {
-                bmiHeader: bi,
-                bmiColors: [std::mem::zeroed()],
-            };
+            let bmi = bitmap_info_32bpp(w, h);
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
             let dib = match CreateDIBSection(md, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
                 Ok(b) => b,
@@ -2196,17 +2196,7 @@ impl App {
             let h = rc.bottom.max(1);
             // 32bpp top-down DIB：与条同一套画法（几何用 Canvas 抗锯齿，文字用 GDI）。
             let md = CreateCompatibleDC(hdc);
-            let mut bi = BITMAPINFOHEADER::default();
-            bi.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bi.biWidth = w;
-            bi.biHeight = -h; // top-down
-            bi.biPlanes = 1;
-            bi.biBitCount = 32;
-            bi.biCompression = BI_RGB.0;
-            let bmi = BITMAPINFO {
-                bmiHeader: bi,
-                bmiColors: [std::mem::zeroed()],
-            };
+            let bmi = bitmap_info_32bpp(w, h);
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
             let dib = match CreateDIBSection(md, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
                 Ok(b) => b,
@@ -2557,15 +2547,26 @@ impl App {
     }
 
     fn drain_alerts(&self) {
-        let mut alerts = self.pending_alerts.lock().unwrap();
-        if alerts.is_empty() {
-            return;
-        }
-        let list: Vec<String> = alerts.drain(..).collect();
-        drop(alerts);
-        for a in list {
-            self.show_balloon("蓝牙设备电量低", &a, true);
-            std::thread::sleep(Duration::from_millis(150));
+        // 一次只弹一条：连着弹多条托盘气泡会互相覆盖（Shell 只显示最后一条）。
+        // 但也不能在 UI 线程里 sleep 等间隔 —— 旧实现 sleep(150ms) 会让消息循环
+        // 在每条提醒上空转，3 条就是 450ms 不响应。改成 ALERT_TIMER 逐条滴灌。
+        let next = {
+            let mut q = self.pending_alerts.lock().unwrap();
+            if q.is_empty() {
+                None
+            } else {
+                Some(q.remove(0))
+            }
+        };
+        let Some(text) = next else { return };
+        self.show_balloon("蓝牙设备电量低", &text, true);
+        if !self.pending_alerts.lock().unwrap().is_empty() {
+            let hwnd = self.hwnd();
+            if !hwnd.0.is_null() {
+                unsafe {
+                    let _ = SetTimer(hwnd, ALERT_TIMER, ALERT_GAP_MS, None);
+                }
+            }
         }
     }
 
@@ -2589,6 +2590,11 @@ impl App {
                         let _ = KillTimer(hwnd, TIP_TIMER);
                     }
                     self.show_tip_for_hover();
+                } else if wparam.0 == ALERT_TIMER {
+                    unsafe {
+                        let _ = KillTimer(hwnd, ALERT_TIMER);
+                    }
+                    self.drain_alerts();
                 } else {
                     self.on_timer();
                 }
@@ -2665,7 +2671,7 @@ impl App {
                 LRESULT(0)
             }
             WM_COMMAND => {
-                self.on_command((wparam.0 & 0xFFFF) as usize);
+                self.on_command(wparam.0 & 0xFFFF);
                 LRESULT(0)
             }
             // Explorer recreates the taskbar (restart / crash / DPI change):
@@ -2677,6 +2683,12 @@ impl App {
             } =>
             {
                 crate::dblog::log("taskbar: TaskbarCreated received -> re-embedding");
+                // Explorer 重启会连同我们的（嵌入式子窗口）和托盘图标一起销毁。
+                // 子窗口会在重建路径里补上托盘图标，但**降级浮动模式**下条是顶层窗口，
+                // 不会随任务栏销毁，也就不会走重建 —— 这里无条件重加一次托盘图标，
+                // 否则图标会被 Explorer 清掉后永久消失（update_tray 的 NIM_MODIFY 静默失败）。
+                // NIM_ADD 同 uID 是幂等的，重复添加只是覆盖。
+                self.add_tray_icon();
                 self.heal_embedding();
                 self.layout_and_resize();
                 LRESULT(0)
@@ -2849,17 +2861,7 @@ impl App {
             let old = SelectObject(md, HGDIOBJ(bmp.0));
             let _ = PrintWindow(hwnd, md, 1);
 
-            let mut bi = BITMAPINFOHEADER::default();
-            bi.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bi.biWidth = w;
-            bi.biHeight = -h; // top-down
-            bi.biPlanes = 1;
-            bi.biBitCount = 32;
-            bi.biCompression = BI_RGB.0;
-            let mut bmi = BITMAPINFO {
-                bmiHeader: bi,
-                bmiColors: [std::mem::zeroed()],
-            };
+            let mut bmi = bitmap_info_32bpp(w, h);
             let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
             GetDIBits(
                 md,
@@ -2982,6 +2984,7 @@ fn poll_loop(app: Arc<App>, rx: Receiver<()>) {
 /// - never shown (no ShowWindow call anywhere)
 /// - WS_EX_TOOLWINDOW: absent from taskbar and Alt-Tab
 /// - WS_EX_NOACTIVATE + non-topmost: never steals focus or covers anything
+///
 /// It stays registered as the RIDEV_INPUTSINK target for the HID keyboard.
 fn create_helper_window(hinst: HINSTANCE, class_name: PCWSTR) -> HWND {
     unsafe {
@@ -3076,791 +3079,14 @@ fn raw_input_device_path(lparam: LPARAM) -> String {
     }
 }
 
-/// Locate the taskbar (Shell_TrayWnd) and the *left edge* of the notification
-/// tray cluster, all in SCREEN coordinates. Returns `None` when Explorer's
-/// taskbar does not exist right now.
-fn find_taskbar() -> Option<(HWND, RECT, Option<i32>)> {
-    unsafe {
-        let shell = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
-        if shell.0.is_null() {
-            return None;
-        }
-        let mut tb = RECT::default();
-        let _ = GetWindowRect(shell, &mut tb);
-        if tb.right <= tb.left || tb.bottom <= tb.top {
-            return None;
-        }
-        Some((shell, tb, find_tray_left(shell)))
-    }
-}
-
-fn find_tray_left(shell: HWND) -> Option<i32> {
-    unsafe {
-        let mut h = FindWindowExW(shell, HWND::default(), w!("TrayNotifyWnd"), PCWSTR::null())
-            .unwrap_or_default();
-        if h.0.is_null() {
-            h = FindWindowExW(shell, HWND::default(), w!("SystemTray"), PCWSTR::null())
-                .unwrap_or_default();
-        }
-        if h.0.is_null() {
-            h = FindWindowW(w!("NotifyIconOverflowWindow"), PCWSTR::null()).unwrap_or_default();
-        }
-        if !h.0.is_null() {
-            let mut r = RECT::default();
-            let _ = GetWindowRect(h, &mut r);
-            if r.right > r.left {
-                return Some(r.left);
-            }
-        }
-        None
-    }
-}
-
-/// Where `hwnd`'s client-area origin sits in SCREEN coordinates.
-unsafe fn client_origin_screen(hwnd: HWND) -> POINT {
-    let mut p = POINT { x: 0, y: 0 };
-    // ScreenToClient maps screen->client; applied to (0,0) it yields minus
-    // the client origin expressed in screen coords.
-    let _ = ScreenToClient(hwnd, &mut p);
-    POINT { x: -p.x, y: -p.y }
-}
-
-/// Translate a screen-space rect into a coordinate space whose origin is at
-/// `origin_screen` (pure; unit-testable).
-fn rect_offset_by(r: RECT, origin_screen: POINT) -> RECT {
-    RECT {
-        left: r.left - origin_screen.x,
-        top: r.top - origin_screen.y,
-        right: r.right - origin_screen.x,
-        bottom: r.bottom - origin_screen.y,
-    }
-}
-
-/// Taskbar geometry in the taskbar's OWN client coordinates — exactly what a
-/// WS_CHILD strip needs for SetWindowPos. `None` when there is no taskbar.
-fn taskbar_client_geometry() -> Option<(RECT, Option<i32>)> {
-    let (_shell, tb, tray_left) = find_taskbar()?;
-    unsafe {
-        let origin = client_origin_screen(_shell);
-        let tb_client = rect_offset_by(tb, origin);
-        let tray_left_client = tray_left.map(|l| l - origin.x);
-        Some((tb_client, tray_left_client))
-    }
-}
-
-/// Pure layout math for the EMBEDDED strip: given the taskbar's own client
-/// rect, the notification area's left edge in the same coordinates, the dock
-/// side and the desired width, return `(x, y, w, h)` for SetWindowPos on a
-/// WS_CHILD window. The strip docks next to the tray cluster, clamped to stay
-/// inside the taskbar no matter how narrow it is (vertical taskbars etc.).
-///
-/// 所有几何常量经 `m` 按 DPI 缩放（96 DPI 时 sc(v) == v，纯函数测试照旧）。
-fn strip_placement_in_taskbar(
-    tb_client: RECT,
-    tray_left_client: Option<i32>,
-    dock_left: bool,
-    width: i32,
-    m: &Metrics,
-) -> (i32, i32, i32, i32) {
-    let tb_w = (tb_client.right - tb_client.left).max(0);
-    let tb_h = (tb_client.bottom - tb_client.top).max(m.sc(MIN_STRIP_HEIGHT));
-    let avail_w = (tb_w - m.sc(4)).max(m.st(MIN_STRIP_WIDTH));
-    let w = width.clamp(m.st(MIN_STRIP_WIDTH), avail_w);
-    let right_edge = match tray_left_client {
-        Some(l) if l > tb_client.left => l - m.sc(GAP_TRAY),
-        _ => tb_client.right - m.sc(TASKBAR_RESERVE),
-    };
-    let max_x = (right_edge - w).max(tb_client.left + m.sc(2));
-    let x = if dock_left {
-        (tb_client.left + m.sc(LEFT_INSET)).min(max_x)
-    } else {
-        max_x
-    };
-    (x, tb_client.top, w, tb_h)
-}
-
-/// True when the foreground window is a genuine fullscreen window — it covers
-/// an entire monitor and isn't the shell. Used to auto-hide the floating strip
-/// during fullscreen video / games so it never draws over the picture.
-fn is_fullscreen_app_active(own_hwnd: HWND) -> bool {
-    const FS_SLACK: i32 = 8; // tolerate 1px-off window rects
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() || fg == own_hwnd || IsIconic(fg).as_bool() {
-            return false;
-        }
-        // Ignore the shell itself (desktop, taskbars).
-        let mut cls = [0u16; 64];
-        let n = GetClassNameW(fg, &mut cls).max(0) as usize;
-        let cls = String::from_utf16_lossy(&cls[..n.min(cls.len())]);
-        if matches!(
-            cls.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "XamlExplorerHostIslandWindow"
-        ) {
-            return false;
-        }
-        // Skip cloaked windows (invisible UWP hosts can be fullscreen-sized).
-        let mut cloaked: u32 = 0;
-        if DwmGetWindowAttribute(
-            fg,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-        {
-            return false;
-        }
-        // Does the foreground window cover a whole monitor?
-        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-            return false;
-        }
-        let mr = mi.rcMonitor;
-        let mut wr = RECT::default();
-        let _ = GetWindowRect(fg, &mut wr);
-        wr.left <= mr.left + FS_SLACK
-            && wr.top <= mr.top + FS_SLACK
-            && wr.right >= mr.right - FS_SLACK
-            && wr.bottom >= mr.bottom - FS_SLACK
-    }
-}
-
-// ---------------------------------------------------------------------------
-fn create_font(height: i32, weight: i32) -> HFONT {
-    unsafe {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            1, // DEFAULT_CHARSET
-            0, // OUT_DEFAULT_PRECIS
-            0, // CLIP_DEFAULT_PRECIS
-            // 灰度抗锯齿。色键色已经改成任务栏底色，边缘与任务栏底色混合，
-            // 不会再有品红毛边 —— 从前的 NONANTIALIASED(硬边) + 8 向描边
-            // 才是"字糊"的真正来源。
-            4, // ANTIALIASED_QUALITY
-            0, // DEFAULT_PITCH
-            w!("Segoe UI"),
-        )
-    }
-}
-
-/// 单次抗锯齿文字绘制，**没有描边**。对比度来自任务栏明暗采样出的 `color`。
-fn draw_text(dc: HDC, x: i32, y: i32, s: &str, color: theme::Rgb) {
-    if s.is_empty() {
-        return;
-    }
-    unsafe {
-        let wcs: Vec<u16> = s.encode_utf16().collect();
-        let _ = SetBkMode(dc, TRANSPARENT);
-        let _ = SetTextColor(dc, COLORREF(color));
-        let _ = TextOutW(dc, x, y, &wcs);
-    }
-}
-
-/// 条上的文字：先铺一层 1px 软阴影，再画抗锯齿文字。
-///
-/// `shade` 是 `theme::Theme::shadow` —— 已按底色预混成不透明色，所以直接画就是
-/// "对底色做 alpha 合成"的效果：干净任务栏上和底色几乎一样（隐形），壁纸透出来的
-/// 花底上则把字托起来。区别于旧版的满强度描边：文字本身是抗锯齿的，阴影只有约 44%。
-fn draw_text_soft(dc: HDC, x: i32, y: i32, s: &str, fg: theme::Rgb, shade: theme::Rgb) {
-    if s.is_empty() {
-        return;
-    }
-    unsafe {
-        let wcs: Vec<u16> = s.encode_utf16().collect();
-        let _ = SetBkMode(dc, TRANSPARENT);
-        let _ = SetTextColor(dc, COLORREF(shade));
-        for (dx, dy) in [
-            (-1, -1),
-            (0, -1),
-            (1, -1),
-            (-1, 0),
-            (1, 0),
-            (-1, 1),
-            (0, 1),
-            (1, 1),
-        ] {
-            let _ = TextOutW(dc, x + dx, y + dy, &wcs);
-        }
-        let _ = SetTextColor(dc, COLORREF(fg));
-        let _ = TextOutW(dc, x, y, &wcs);
-    }
-}
-
-// ---------------------------------------------------------------------------
-/// 32bpp top-down DIB 上的抗锯齿几何画笔。
-///
-/// 条是抠色窗口：底色 = 色键色 = 任务栏底色。图形边缘按覆盖度与底色混合后，
-/// 要么正好等于底色（被色键抠掉），要么就是"图形叠在任务栏上"该有的样子。
-/// 这是抠色窗口里唯一不会出毛边的抗锯齿做法。
-struct Canvas {
-    bits: *mut u8, // BGRA, top-down, stride = w * 4
-    w: i32,
-    h: i32,
-}
-
-impl Canvas {
-    fn new(bits: *mut u8, w: i32, h: i32) -> Self {
-        Self { bits, w, h }
-    }
-
-    fn clear(&mut self, color: theme::Rgb) {
-        if self.bits.is_null() || self.w <= 0 || self.h <= 0 {
-            return;
-        }
-        // theme::Rgb 是 COLORREF（低字节 = R），而 32bpp DIB 的内存序是 BGRA。
-        let r = (color & 0xFF) as u8;
-        let g = ((color >> 8) & 0xFF) as u8;
-        let b = ((color >> 16) & 0xFF) as u8;
-        for y in 0..self.h {
-            let row = self.row(y);
-            for px in row.chunks_exact_mut(4) {
-                px[0] = b;
-                px[1] = g;
-                px[2] = r;
-                px[3] = 0xFF;
-            }
-        }
-    }
-
-    fn row(&mut self, y: i32) -> &mut [u8] {
-        let stride = (self.w as usize) * 4;
-        unsafe { std::slice::from_raw_parts_mut(self.bits.add(y as usize * stride), stride) }
-    }
-
-    /// 把 `color` 按覆盖度 `cover`（0..=255）叠到已有像素上。
-    fn blend(&mut self, x: i32, y: i32, color: theme::Rgb, cover: u32) {
-        if self.bits.is_null() || x < 0 || y < 0 || x >= self.w || y >= self.h || cover == 0 {
-            return;
-        }
-        let cover = cover.min(255);
-        let inv = 255 - cover;
-        // 内存序 BGRA（COLORREF 是 R 在低字节，正好相反）
-        let ch = [
-            ((color >> 16) & 0xFF) as u32, // B
-            ((color >> 8) & 0xFF) as u32,  // G
-            (color & 0xFF) as u32,         // R
-        ];
-        let row = self.row(y);
-        let o = (x as usize) * 4;
-        for i in 0..3 {
-            row[o + i] = ((ch[i] * cover + (row[o + i] as u32) * inv + 127) / 255) as u8;
-        }
-        row[o + 3] = 0xFF; // 色键合成不看 alpha
-    }
-
-    /// 实心圆（状态点）。
-    fn disc(&mut self, cx: f32, cy: f32, rad: f32, color: theme::Rgb) {
-        let rad = rad.max(0.5);
-        let x0 = (cx - rad - 1.0).floor() as i32;
-        let y0 = (cy - rad - 1.0).floor() as i32;
-        let x1 = (cx + rad + 1.0).ceil() as i32;
-        let y1 = (cy + rad + 1.0).ceil() as i32;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let fx = x as f32 + 0.5;
-                let fy = y as f32 + 0.5;
-                let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - rad;
-                self.blend(x, y, color, coverage(-d));
-            }
-        }
-    }
-
-    /// 圆角矩形：`stroke <= 0.0` 表示实心，否则画 `stroke` 像素宽（居中）的描边。
-    fn rounded_rect(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        r: f32,
-        stroke: f32,
-        color: theme::Rgb,
-    ) {
-        if self.bits.is_null() || w <= 0.0 || h <= 0.0 {
-            return;
-        }
-        // 描边必须落在**像素中心线**上：1px 描边若压在像素边界（整数坐标）上，
-        // 会被劈成相邻两列各 50%，看起来又虚又脏。实心则相反 —— 边界落在整数
-        // （像素边界）上才是干净的一列。
-        let (x, y) = if stroke > 0.0 {
-            (x + 0.5, y + 0.5)
-        } else {
-            (x, y)
-        };
-        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
-        let cx = x + w * 0.5;
-        let cy = y + h * 0.5;
-        let hx = (w * 0.5 - r).max(0.0);
-        let hy = (h * 0.5 - r).max(0.0);
-        let pad = 0.5 + stroke.abs() * 0.5 + 1.0;
-        let x0 = (x - pad).floor() as i32;
-        let y0 = (y - pad).floor() as i32;
-        let x1 = (x + w + pad).ceil() as i32;
-        let y1 = (y + h + pad).ceil() as i32;
-        for py in y0..y1 {
-            for px in x0..x1 {
-                let fx = px as f32 + 0.5;
-                let fy = py as f32 + 0.5;
-                // IQ 的 rounded-box SDF（b = 半宽高）
-                let qx = (fx - cx).abs() - hx;
-                let qy = (fy - cy).abs() - hy;
-                let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
-                    + qx.max(qy).min(0.0)
-                    - r;
-                let cover = if stroke <= 0.0 {
-                    coverage(-d)
-                } else {
-                    coverage(stroke * 0.5 - d.abs())
-                };
-                self.blend(px, py, color, cover);
-            }
-        }
-    }
-}
-
-/// 像素中心到图形边界的"内侧余量" → 覆盖度 0..=255（0.5 处正好半覆盖）。
-fn coverage(margin: f32) -> u32 {
-    let a = (margin + 0.5).clamp(0.0, 1.0);
-    (a * 255.0 + 0.5) as u32
-}
-
-/// 迷你电池字形（形态「图标」）：圆角外壳描边 + 正极端子 + 内部填充块。
-/// `fill = None` 表示空槽 —— 离线，或设备没有开放电量服务。
-fn battery_glyph(
-    cv: &mut Canvas,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    shell: theme::Rgb,
-    fill: Option<(theme::Rgb, u8)>,
-) {
-    if w < 4 || h < 4 {
-        return;
-    }
-    // 全部取整：只有宽高是整数，四条边才会同时落在像素中心线上（配合下面
-    // rounded_rect 对描边的 +0.5 对齐），1px 外壳才是一条实线而不是两列半透明。
-    let wf = (w as f32).round();
-    let hf = (h as f32).round();
-    let body = (wf * 0.84).round().max(4.0); // 右侧留给正极端子
-    let term = (wf - body).max(2.0);
-    let stroke = if h >= 15 { 2.0 } else { 1.0 };
-    let radius = (hf * 0.28).max(1.5);
-
-    cv.rounded_rect(x as f32, y as f32, body, hf, radius, stroke, shell);
-
-    let th = (hf * 0.4).round().max(2.0);
-    cv.rounded_rect(
-        x as f32 + body + 1.0,
-        y as f32 + (hf - th) * 0.5,
-        term,
-        th,
-        term * 0.4,
-        0.0,
-        shell,
-    );
-
-    let Some((color, pct)) = fill else { return };
-    let inset = stroke + 1.0;
-    let fw_max = (body - inset * 2.0 - 1.0).floor().max(1.0);
-    let fh = (hf - inset * 2.0).floor();
-    if fw_max < 1.0 || fh < 1.0 {
-        return;
-    }
-    let pct = pct.min(100) as f32;
-    if pct <= 0.0 {
-        return;
-    }
-    // 有电就至少画 1px，免得 3% 看起来和 0% 一模一样
-    let fw = (fw_max * pct / 100.0).round().max(1.0).min(fw_max);
-    cv.rounded_rect(
-        x as f32 + inset,
-        y as f32 + inset,
-        fw,
-        fh,
-        1.0,
-        0.0,
-        color,
-    );
-}
-
-fn text_size(dc: HDC, s: &str) -> (i32, i32) {
-    unsafe {
-        let buf: Vec<u16> = s.encode_utf16().collect();
-        let mut size = SIZE::default();
-        let _ = GetTextExtentPoint32W(dc, &buf, &mut size);
-        (size.cx, size.cy)
-    }
-}
-
-fn value_text(d: &crate::model::Device) -> String {
-    match d.battery {
-        Some(v) => format!("{v}%"),
-        None => "--".to_string(),
-    }
-}
-
-fn worst_battery(snap: &Snapshot) -> Option<u8> {
-    snap.devices
-        .iter()
-        .filter(|d| d.battery.is_some())
-        .map(|d| d.battery.unwrap())
-        .min()
-}
-
-fn fill_wchars(buf: &mut [u16], s: &str, max: usize) {
-    let cap = buf.len().min(max);
-    for (i, c) in s.encode_utf16().take(cap.saturating_sub(1)).enumerate() {
-        buf[i] = c;
-    }
-    if cap > 0 {
-        buf[cap - 1] = 0;
-    }
-}
-
-fn checked_flag(on: bool) -> MENU_ITEM_FLAGS {
-    MENU_ITEM_FLAGS(MF_STRING.0 | if on { MF_CHECKED.0 } else { 0 })
-}
-
-/// 字号档位的菜单文案。
-fn preset_label(pct: u32) -> PCWSTR {
-    match pct {
-        80 => w!("小"),
-        100 => w!("标准"),
-        120 => w!("大"),
-        _ => w!("特大"),
-    }
-}
-
-fn append_item(menu: HMENU, id: usize, text: PCWSTR, checked: bool) {
-    unsafe {
-        let _ = AppendMenuW(menu, checked_flag(checked), id, text);
-    }
-}
-
-fn append_popup(parent: HMENU, child: HMENU, text: PCWSTR) {
-    unsafe {
-        let _ = AppendMenuW(parent, MF_POPUP, child.0 as usize, text);
-    }
-}
-
-fn append_flags(
-    menu: HMENU,
-    flags: MENU_ITEM_FLAGS,
-    id: usize,
-    text: &str,
-    keep: &mut Vec<Vec<u16>>,
-) {
-    keep.push(text.encode_utf16().chain(std::iter::once(0)).collect());
-    let p = PCWSTR(keep.last().unwrap().as_ptr());
-    unsafe {
-        let _ = AppendMenuW(menu, flags, id, p);
-    }
-}
-
-fn open_ms_settings(uri: &str) {
-    let w: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let _ = ShellExecuteW(
-            HWND::default(),
-            w!("open"),
-            PCWSTR(w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
-}
-
-pub(crate) fn set_autostart(enabled: bool) {
-    unsafe {
-        let run = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, run, 0, KEY_SET_VALUE, &mut key).0 != 0 {
-            return;
-        }
-        if enabled {
-            let exe = std::env::current_exe().unwrap_or_default();
-            let value = format!("\"{}\"", exe.to_string_lossy().replace('/', "\\"));
-            let mut bytes: Vec<u8> = value
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .flat_map(|u| u.to_le_bytes())
-                .collect();
-            let _ = RegSetValueExW(key, w!("BtBatteryBar"), 0, REG_SZ, Some(&mut bytes));
-        } else {
-            let _ = RegDeleteValueW(key, w!("BtBatteryBar"));
-        }
-        let _ = RegCloseKey(key);
-    }
-}
-
-fn max_strip_width() -> i32 {
-    unsafe {
-        let mut wa = RECT::default();
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut wa as *mut _ as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-        ((wa.right - wa.left) * 70) / 100
-    }
-}
-
-/// Write a top-down BGRA buffer as a BMP file (rows reversed for bottom-up layout).
-fn write_bmp(path: &std::path::Path, w: u32, h: u32, bgra_top_down: &[u8]) {
-    use std::io::Write;
-    let row_stride = w as usize * 4;
-    if bgra_top_down.len() < row_stride * h as usize {
-        return;
-    }
-    let file_size = 54 + bgra_top_down.len();
-    let mut data = Vec::with_capacity(file_size);
-    data.extend_from_slice(b"BM");
-    data.extend_from_slice(&(file_size as u32).to_le_bytes());
-    data.extend_from_slice(&0u16.to_le_bytes());
-    data.extend_from_slice(&0u16.to_le_bytes());
-    data.extend_from_slice(&54u32.to_le_bytes());
-    // BITMAPINFOHEADER
-    data.extend_from_slice(&40u32.to_le_bytes());
-    data.extend_from_slice(&w.to_le_bytes());
-    data.extend_from_slice(&h.to_le_bytes());
-    data.extend_from_slice(&1u16.to_le_bytes());
-    data.extend_from_slice(&32u16.to_le_bytes());
-    data.extend_from_slice(&0u32.to_le_bytes());
-    data.extend_from_slice(&(bgra_top_down.len() as u32).to_le_bytes());
-    data.extend_from_slice(&0i32.to_le_bytes());
-    data.extend_from_slice(&0i32.to_le_bytes());
-    data.extend_from_slice(&0u32.to_le_bytes());
-    data.extend_from_slice(&0u32.to_le_bytes());
-    for row in (0..h as usize).rev() {
-        let start = row * row_stride;
-        data.extend_from_slice(&bgra_top_down[start..start + row_stride]);
-    }
-    if let Ok(mut f) = std::fs::File::create(path) {
-        let _ = f.write_all(&data);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Pure layout math tests — run without any real Explorer / taskbar.
-#[cfg(test)]
-mod layout_tests {
-    use super::{
-        FONT_PRESETS, GAP_TRAY, LEFT_INSET, MAX_TEXT_PCT, MIN_STRIP_HEIGHT, MIN_STRIP_WIDTH,
-        MIN_TEXT_PCT, Metrics, TASKBAR_RESERVE, rect_offset_by, strip_placement_in_taskbar,
-    };
-    use windows::Win32::Foundation::{POINT, RECT};
-
-    /// 96 DPI（100% 缩放）：纯函数行为与改动前逐位一致。
-    fn m96() -> Metrics {
-        Metrics::new(96)
-    }
-
-    fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
-        RECT {
-            left: l,
-            top: t,
-            right: r,
-            bottom: b,
-        }
-    }
-
-    /// Bottom taskbar on a 3840x2160 screen at 150% DPI (taskbar height 72):
-    /// screen rect vs its own client rect.
-    #[test]
-    fn screen_rect_maps_into_taskbar_client_coords() {
-        // Taskbar spans the full width; client origin sits at (12, 2088).
-        let origin = POINT { x: 12, y: 2088 };
-        let screen = rect(-12, 2088, 3852, 2160);
-        let c = rect_offset_by(screen, origin);
-        assert_eq!(c, rect(-24, 0, 3840, 72));
-        // Tray left edge converts the same way.
-        assert_eq!(3600 - origin.x, 3588);
-    }
-
-    #[test]
-    fn negative_origin_secondary_monitor_left_of_primary() {
-        let origin = POINT { x: -1920, y: 0 };
-        let screen = rect(-1920, -60, 0, 0);
-        let c = rect_offset_by(screen, origin);
-        assert_eq!(c, rect(0, -60, 1920, 0));
-    }
-
-    #[test]
-    fn embedded_docks_right_next_to_tray() {
-        let tb = rect(0, 0, 3840, 72);
-        let (x, y, w, h) = strip_placement_in_taskbar(tb, Some(3600), false, 400, &m96());
-        assert_eq!(y, 0);
-        assert_eq!(h, 72);
-        assert_eq!(w, 400);
-        // right edge must end exactly GAP_TRAY left of the tray cluster
-        assert_eq!(x + w + GAP_TRAY, 3600);
-    }
-
-    #[test]
-    fn embedded_docks_left_with_inset() {
-        let tb = rect(0, 0, 3840, 72);
-        let (x, y, w, h) = strip_placement_in_taskbar(tb, Some(3600), true, 400, &m96());
-        assert_eq!(x, LEFT_INSET);
-        assert_eq!(y, 0);
-        assert_eq!(w, 400);
-        assert_eq!(h, 72);
-    }
-
-    #[test]
-    fn embedded_falls_back_to_reserve_when_tray_not_found() {
-        let tb = rect(0, 0, 3840, 72);
-        let (_, _, w, _) = strip_placement_in_taskbar(tb, None, false, 400, &m96());
-        let (xr, _, _, _) = strip_placement_in_taskbar(tb, None, false, w, &m96());
-        assert_eq!(xr + w, tb.right - TASKBAR_RESERVE);
-    }
-
-    #[test]
-    fn embedded_overwide_strip_stays_inside_taskbar() {
-        let tb = rect(0, 0, 2000, 48);
-        let tray_left = 1800;
-        // Absurdly wide strip cannot fit before the tray; the math must
-        // still keep it inside the taskbar bounds.
-        let (x, _, w, h) = strip_placement_in_taskbar(tb, Some(tray_left), false, 5000, &m96());
-        assert_eq!(h, 48);
-        assert_eq!(w, tb.right - tb.left - 4);
-        assert!(x >= tb.left + 2);
-        assert!(x + w <= tb.right);
-    }
-
-    #[test]
-    fn embedded_vertical_taskbar_clamps_width_and_height() {
-        // Left-docked vertical taskbar: narrow but tall.
-        let tb = rect(0, 0, 80, 1080);
-        let (x, y, w, h) = strip_placement_in_taskbar(tb, Some(80), true, 600, &m96());
-        assert_eq!(y, 0);
-        assert_eq!(h, 1080);
-        assert_eq!(w, 76); // 80 - 4
-        assert!(x >= tb.left + 2);
-        assert!(x + w <= tb.right);
-    }
-
-    #[test]
-    fn embedded_degenerate_height_gets_floor() {
-        let tb = rect(0, 0, 1000, 10);
-        let (_, _, _, h) = strip_placement_in_taskbar(tb, Some(900), false, 300, &m96());
-        assert_eq!(h, MIN_STRIP_HEIGHT);
-    }
-
-    #[test]
-    fn min_width_respected_on_tiny_taskbars() {
-        let tb = rect(0, 0, 20, 1080);
-        let (_, _, w, _) = strip_placement_in_taskbar(tb, None, false, 600, &m96());
-        assert_eq!(w, MIN_STRIP_WIDTH);
-    }
-
-    /// DPI 缩放：150% 下所有几何量按 1.5 放大（真机是 2560x1440@150%）。
-    #[test]
-    fn metrics_scale_all_geometry_at_150_percent() {
-        let m = Metrics::new(144);
-        assert_eq!(m.sc(6), 9); // MARGIN_X / GAP_TRAY
-        assert_eq!(m.sc(8), 12); // DOT
-        assert_eq!(m.sc(40), 60); // STRIP_HEIGHT
-        assert_eq!(m.sc(80), 120); // 最小条宽
-        assert_eq!(m.sc(MIN_STRIP_HEIGHT), 36);
-        // 退化任务栏高度下限也按 DPI 放大
-        let tb = rect(0, 0, 1000, 10);
-        let (_, _, _, h) = strip_placement_in_taskbar(tb, Some(900), false, 300, &m);
-        assert_eq!(h, 36);
-        // 与托盘的间隙同样放大：1200 - 9
-        let tb2 = rect(0, 0, 2000, 72);
-        let (x, _, w, _) = strip_placement_in_taskbar(tb2, Some(1200), false, 300, &m);
-        assert_eq!(x + w, 1191);
-    }
-
-    /// 字号档：DPI × 用户百分比（真机 150% 下：字体设计值 13 -> 19.5px）
-    #[test]
-    fn metrics_text_pct_scales_text_metrics() {
-        let base = Metrics::with_text_pct(144, 100);
-        assert_eq!(base.st(13), 20); // 150% 下字体 20px（修复前是 24px）
-        assert_eq!(base.sc(13), 20);
-        let small = Metrics::with_text_pct(144, 80);
-        assert_eq!(small.st(13), 16); // 小一档
-        assert_eq!(small.st(8), 10); // DOT 跟着缩
-        let big = Metrics::with_text_pct(144, 140);
-        assert_eq!(big.st(13), 28); // 特大
-        // 与字号无关的几何量（浮动条高度等）不受档位影响
-        assert_eq!(base.sc(40), big.sc(40));
-        assert_eq!(base.sc(40), 60);
-        // 越界档位被钳制
-        assert_eq!(
-            Metrics::with_text_pct(96, 10).st(10),
-            Metrics::with_text_pct(96, 70).st(10)
-        );
-        assert_eq!(
-            Metrics::with_text_pct(96, 9999).st(10),
-            Metrics::with_text_pct(96, 160).st(10)
-        );
-    }
-
-    /// 档位表本身的自检：id 唯一、百分比在允许区间内且包含默认档。
-    #[test]
-    fn font_presets_are_sane() {
-        let ids: Vec<usize> = FONT_PRESETS.iter().map(|(id, _)| *id).collect();
-        let mut uniq = ids.clone();
-        uniq.sort_unstable();
-        uniq.dedup();
-        assert_eq!(uniq.len(), ids.len(), "菜单 id 必须唯一");
-        for (_, pct) in FONT_PRESETS {
-            assert!(
-                (MIN_TEXT_PCT..=MAX_TEXT_PCT).contains(&pct),
-                "档位 {pct} 超出允许范围"
-            );
-        }
-        assert!(
-            FONT_PRESETS
-                .iter()
-                .any(|(_, p)| *p == crate::settings::DEFAULT_TEXT_PCT),
-            "必须有默认档"
-        );
-    }
-
-    #[test]
-    fn metrics_treat_invalid_dpi_as_96() {
-        assert_eq!(Metrics::new(0).sc(10), 10);
-        assert_eq!(Metrics::new(-5).sc(10), 10);
-        assert_eq!(Metrics::new(192).sc(10), 20); // 200%
-    }
-
-    /// 系统 DPI 未知时不能把条宽算成 0（旧代码 .min(0) 会做出 0 像素窗口）。
-    #[test]
-    fn max_strip_width_floor_is_never_zero() {
-        let m = Metrics::new(144);
-        let floored = 0i32.max(m.sc(MIN_STRIP_WIDTH));
-        assert_eq!(floored, 60);
-        assert!(floored > 0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Pure policy tests — embedding / destroy decisions without any real window.
 #[cfg(test)]
 mod policy_tests {
-    use super::{StripVisibility, should_schedule_rebuild_after_destroy, strip_visibility};
+    use super::{
+        FONT_PRESETS, StripVisibility, should_schedule_rebuild_after_destroy, strip_visibility,
+    };
+    use crate::settings::{MAX_TEXT_PCT, MIN_TEXT_PCT};
 
     /// A user-hidden strip must never be asked to show — not by embedding,
     /// not by healing, not after an Explorer rebuild.
@@ -3894,151 +3120,26 @@ mod policy_tests {
         assert!(!should_schedule_rebuild_after_destroy(true, false));
         assert!(!should_schedule_rebuild_after_destroy(false, false));
     }
-}
 
-// ---------------------------------------------------------------------------
-// 抗锯齿画布的纯像素测试：不碰任何真实窗口/DC，直接写一块内存。
-#[cfg(test)]
-mod canvas_tests {
-    use super::{Canvas, battery_glyph, coverage};
-    use crate::theme;
-
-    fn storage(w: i32, h: i32) -> Vec<u8> {
-        vec![0u8; (w * h * 4) as usize]
-    }
-
-    /// 内存是 BGRA，换算回 theme::Rgb（COLORREF：R 在低字节）。
-    fn px(buf: &[u8], w: i32, x: i32, y: i32) -> u32 {
-        let o = ((y * w + x) * 4) as usize;
-        (buf[o + 2] as u32) | ((buf[o + 1] as u32) << 8) | ((buf[o] as u32) << 16)
-    }
-
+    /// 菜单字号档位：id 唯一、百分比在允许范围内、且必有一个等于默认档。
     #[test]
-    fn coverage_is_half_at_the_boundary() {
-        assert_eq!(coverage(0.0), 128);
-        assert_eq!(coverage(0.5), 255);
-        assert_eq!(coverage(-0.5), 0);
-        assert_eq!(coverage(9.0), 255);
-        assert_eq!(coverage(-9.0), 0);
-    }
-
-    #[test]
-    fn clear_paints_the_backdrop_everywhere() {
-        let (w, h) = (8, 6);
-        let mut buf = storage(w, h);
-        // 故意用非灰底色：R≠B 才查得出通道写反（灰色底色会把 bug 掩盖掉）
-        let key = theme::rgb(0x50, 0x7B, 0x86);
-        let mut cv = Canvas::new(buf.as_mut_ptr(), w, h);
-        cv.clear(key);
-        drop(cv);
-        assert_ne!((key & 0xFF), ((key >> 16) & 0xFF), "测试前提：R != B");
-        for y in 0..h {
-            for x in 0..w {
-                assert_eq!(px(&buf, w, x, y), key, "({x},{y}) 必须是底色");
-            }
+    fn font_presets_are_sane() {
+        let ids: Vec<usize> = FONT_PRESETS.iter().map(|(id, _)| *id).collect();
+        let mut uniq = ids.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), ids.len(), "菜单 id 必须唯一");
+        for (_, pct) in FONT_PRESETS {
+            assert!(
+                (MIN_TEXT_PCT..=MAX_TEXT_PCT).contains(&pct),
+                "档位 {pct} 超出允许范围"
+            );
         }
-    }
-
-    /// 1px 描边必须整列落在像素上。压在像素边界上会被劈成相邻两列各 50%，
-    /// 视觉上就是"虚、脏"的细线 —— 电池外壳必须避免这种情况。
-    #[test]
-    fn one_pixel_stroke_lands_on_a_single_pixel_column() {
-        let (w, h) = (40, 30);
-        let mut buf = storage(w, h);
-        let key = theme::rgb(0x50, 0x7B, 0x86);
-        let col = theme::rgb(0xC9, 0x70, 0x70);
-        let mut cv = Canvas::new(buf.as_mut_ptr(), w, h);
-        cv.clear(key);
-        cv.rounded_rect(10.0, 10.0, 20.0, 10.0, 3.0, 1.0, col);
-        drop(cv);
-        assert_eq!(
-            px(&buf, w, 10, 15),
-            col,
-            "左边线应整列满覆盖在 x=10 上"
+        assert!(
+            FONT_PRESETS
+                .iter()
+                .any(|(_, p)| *p == crate::settings::DEFAULT_TEXT_PCT),
+            "必须有默认档"
         );
-        assert_eq!(px(&buf, w, 9, 15), key, "相邻列不该被劈掉一半");
-        assert_eq!(px(&buf, w, 11, 15), key, "描边内部是空的");
-        // 右边线同样对齐（宽 20 为整数 → 两条边同时落在像素中心线）
-        assert_eq!(px(&buf, w, 30, 15), col, "右边线应整列满覆盖在 x=30 上");
-        assert_eq!(px(&buf, w, 31, 15), key);
-    }
-
-    /// 抗锯齿的核心不变量：边缘像素必须**严格落在底色与图形色之间**。
-    /// 越界 = 出现毛边（旧实现的品红毛边就是这么来的）。
-    #[test]
-    fn antialiased_edges_stay_between_backdrop_and_color() {
-        let (w, h) = (32, 32);
-        let mut buf = storage(w, h);
-        let key = theme::rgb(0x50, 0x7B, 0x86); // 非灰：通道写反会立刻出界
-        let col = theme::rgb(0x6F, 0xA9, 0x86);
-        let mut cv = Canvas::new(buf.as_mut_ptr(), w, h);
-        cv.clear(key);
-        cv.disc(16.5, 16.5, 7.0, col);
-        drop(cv);
-
-        // 内存序 BGRA ↔ COLORREF（R 在低字节）的对应关系
-        let byte = |c: theme::Rgb, i: usize| match i {
-            0 => ((c >> 16) & 0xFF) as u8, // B
-            1 => ((c >> 8) & 0xFF) as u8,  // G
-            _ => (c & 0xFF) as u8,         // R
-        };
-        for y in 0..h {
-            for x in 0..w {
-                let o = ((y * w + x) * 4) as usize;
-                for i in 0..3 {
-                    let v = buf[o + i];
-                    let lo = byte(key, i).min(byte(col, i));
-                    let hi = byte(key, i).max(byte(col, i));
-                    assert!(
-                        v >= lo && v <= hi,
-                        "({x},{y}) 字节{i}={v} 超出底色[{lo},{hi}] → 毛边"
-                    );
-                }
-                assert_eq!(buf[o + 3], 0xFF, "色键合成不看 alpha，但应保持不透明");
-            }
-        }
-        // 圆心是纯图形色；离远的角落仍是底色（= 被色键抠掉的部分）
-        assert_eq!(px(&buf, w, 16, 16), col);
-        assert_eq!(px(&buf, w, 0, 0), key);
-        // 回归：R/B 一旦写反，抠色色键就对不上，整条会变成一块不透明色板
-        assert_eq!(
-            px(&buf, w, 0, 10),
-            key,
-            "底色必须与色键逐位相同，否则背景抠不掉"
-        );
-    }
-
-    /// 图标形态的电池字形：壳 + 填充要画出来，字形以外一个像素都不能动。
-    #[test]
-    fn battery_glyph_draws_inside_its_box_only() {
-        let (w, h) = (40, 24);
-        let mut buf = storage(w, h);
-        // 非灰底色：通道写反时 "框外仍是底色" 会立刻失败
-        let key = theme::rgb(0x50, 0x7B, 0x86);
-        let col = theme::rgb(0x6F, 0xA9, 0x86);
-        let mut cv = Canvas::new(buf.as_mut_ptr(), w, h);
-        cv.clear(key);
-        battery_glyph(&mut cv, 10, 6, 17, 10, col, Some((col, 100)));
-        drop(cv);
-
-        assert_eq!(px(&buf, w, 0, 0), key, "字形框外不能有像素");
-        assert_eq!(px(&buf, w, 39, 23), key, "字形框外不能有像素");
-        let mut painted = 0;
-        for y in 6..16 {
-            for x in 10..30 {
-                if px(&buf, w, x, y) != key {
-                    painted += 1;
-                }
-            }
-        }
-        assert!(painted > 30, "字形应该被画出来，实际着色像素 {painted}");
-
-        // 空槽（离线 / 无电量服务）只有外壳，内部仍是底色
-        let mut buf2 = storage(w, h);
-        let mut cv2 = Canvas::new(buf2.as_mut_ptr(), w, h);
-        cv2.clear(key);
-        battery_glyph(&mut cv2, 10, 6, 17, 10, col, None);
-        drop(cv2);
-        assert_eq!(px(&buf2, w, 17, 10), key, "fill=None 时内部必须留空");
     }
 }

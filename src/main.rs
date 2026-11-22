@@ -15,6 +15,7 @@
 mod app;
 mod btreader;
 mod dblog;
+mod draw;
 mod hid;
 mod hidpp;
 mod hidwatch;
@@ -23,6 +24,7 @@ mod model;
 mod rename;
 mod settings;
 mod theme;
+mod winsys;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -150,14 +152,20 @@ fn main() {
 /// 内核互斥体句柄**故意不关闭**：进程存活期间对象一直存在，进程退出时由系统回收；
 /// windows-core 0.58 的 `HANDLE` 没有 Drop，因此这里丢弃返回值不会释放互斥体。
 fn single_instance_taken() -> bool {
-    unsafe {
-        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-        use windows::Win32::System::Threading::CreateMutexW;
-        use windows::core::PCWSTR;
-        let name: Vec<u16> = "BtBatteryBarSingleInstance\0".encode_utf16().collect();
-        CreateMutexW(None, false, PCWSTR(name.as_ptr())).is_ok()
-            && GetLastError() == ERROR_ALREADY_EXISTS
-    }
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::PCWSTR;
+
+    let name: Vec<u16> = "BtBatteryBarSingleInstance\0".encode_utf16().collect();
+    // `GetLastError()` 只在刚返回的调用之后有效，必须先读再碰任何其它 Win32 函数。
+    // 旧写法把它和 `.is_ok()` 写在同一个 `&&` 表达式里：语义上能工作（windows-rs
+    // 的 Result 转换不碰 last-error），但一旦哪天包一层日志/断言就会静默失效。
+    let (ok, last_error) = unsafe {
+        let r = CreateMutexW(None, false, PCWSTR(name.as_ptr()));
+        let last = GetLastError();
+        (r.is_ok(), last)
+    };
+    ok && last_error == ERROR_ALREADY_EXISTS
 }
 
 fn dump_battery_props() {

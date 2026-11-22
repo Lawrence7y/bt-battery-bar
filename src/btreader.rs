@@ -547,7 +547,7 @@ pub fn bt_addr_from_instance_id(id: &str) -> Option<String> {
         if idx >= 12 {
             let hex = &up[idx - 12..idx];
             if hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Some(punctuate_bt_addr(&hex));
+                return Some(punctuate_bt_addr(hex));
             }
         }
     }
@@ -563,8 +563,10 @@ fn hfp_battery_map() -> HashMap<String, u8> {
         };
         let mut i = 0u32;
         loop {
-            let mut info = SP_DEVINFO_DATA::default();
-            info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+            let mut info = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
             if SetupDiEnumDeviceInfo(hdev, i, &mut info).is_err() {
                 break;
             }
