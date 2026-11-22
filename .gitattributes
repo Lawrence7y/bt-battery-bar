@@ -1,0 +1,27 @@
+# 统一换行符：仓库内一律 LF。
+# 曾经因为缺少这个文件，Windows 侧编辑器把 22 个文件整体改写成 CRLF，
+# 产生 7151 行的纯换行噪音 diff（git diff --ignore-cr-at-eol 为空）。
+* text=auto
+
+*.rs    text eol=lf
+*.toml  text eol=lf
+*.md    text eol=lf
+*.json  text eol=lf
+*.xml   text eol=lf
+*.cs    text eol=lf
+
+# Windows 脚本按 CRLF 保存（PowerShell 5.1 与 cmd 对 LF-only 处理不一致）
+*.ps1   text eol=crlf
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+
+# 二进制资源不做换行转换
+*.png   binary
+*.jpg   binary
+*.ico   binary
+*.exe   binary
+*.dll   binary
+*.msix  binary
+*.pfx   binary
+*.cer   binary
+*.zip   binary
