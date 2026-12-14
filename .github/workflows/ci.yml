@@ -19,14 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 用 stable 而不是钉死版本：clippy 的 lint 集合随版本增长，
-      # `-D warnings` 只在最新 clippy 下才是有意义的门禁；旧 clippy 认不出
-      # 新 lint 名（例如 clippy::manual_is_multiple_of）会以 unknown_lints 误红。
-      # MSRV 由下面单独 job 用 1.88 守。
-      - name: Install Rust (stable)
+      # 工具链钉死版本而不是跟 stable：clippy 每次发版都会新增 lint，
+      # `-D warnings` 在 stable 上会周期性地"上游一加规则就红"，与代码质量无关。
+      # 需要跟着升级时：本地把版本号改掉 → `cargo clippy --all-targets -- -D warnings`
+      # 修完告警 → 一起提交。MSRV（1.88）由下面单独 job 守。
+      - name: Install Rust (1.100)
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: 1.100
           components: clippy
 
       - uses: Swatinem/rust-cache@v2

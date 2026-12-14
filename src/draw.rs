@@ -132,7 +132,7 @@ impl Canvas {
         let b = ((color >> 16) & 0xFF) as u8;
         for y in 0..self.h {
             let row = self.row(y);
-            for px in row.chunks_exact_mut(4) {
+            for px in row.as_chunks_mut::<4>().0 {
                 px[0] = b;
                 px[1] = g;
                 px[2] = r;
