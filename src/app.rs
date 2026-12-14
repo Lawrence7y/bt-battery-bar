@@ -1693,7 +1693,7 @@ impl App {
             }
             Err(e) => {
                 let n = self.recreate_attempts.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n % 10 == 0 {
+                if n == 1 || n.is_multiple_of(10) {
                     crate::dblog::log(&format!(
                         "taskbar: recreate attempt {n} failed ({e}); retrying via helper timer"
                     ));

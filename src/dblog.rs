@@ -27,10 +27,10 @@ pub fn log(msg: &str) {
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // 注意：这里刻意不用 `is_multiple_of()`（clippy 会建议），它需要 Rust 1.87+，
-    // 而本项目声明的 MSRV 是 1.85。
-    #[allow(clippy::manual_is_multiple_of)]
-    let check_size = WRITES.fetch_add(1, Ordering::Relaxed) % SIZE_CHECK_EVERY == 0;
+    // `is_multiple_of()` 自 Rust 1.87 稳定，本项目 MSRV 1.88，可直接用。
+    let check_size = WRITES
+        .fetch_add(1, Ordering::Relaxed)
+        .is_multiple_of(SIZE_CHECK_EVERY);
     if check_size {
         rotate_if_too_big(&p);
     }

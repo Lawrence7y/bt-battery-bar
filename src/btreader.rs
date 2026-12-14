@@ -543,12 +543,12 @@ pub fn bt_addr_from_instance_id(id: &str) -> Option<String> {
             return Some(punctuate_bt_addr(&hex));
         }
     }
-    if let Some(idx) = up.find("_C000") {
-        if idx >= 12 {
-            let hex = &up[idx - 12..idx];
-            if hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Some(punctuate_bt_addr(hex));
-            }
+    if let Some(idx) = up.find("_C000")
+        && idx >= 12
+    {
+        let hex = &up[idx - 12..idx];
+        if hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(punctuate_bt_addr(hex));
         }
     }
     None

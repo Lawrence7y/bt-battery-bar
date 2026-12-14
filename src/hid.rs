@@ -405,16 +405,17 @@ pub fn spy() {
                 continue;
             }
 
-            if d.vid == 0x373B && in_len == 17 {
-                if let Some((h0, _)) = open_hid(&d.path) {
-                    let _ = HidD_SetNumInputBuffers(h0, 64);
-                    let cmd = pad_report(build_compx_cmd(0x08, 17), out_len.max(17));
-                    match hid_write_then_read(h0, &cmd, in_len, 1500, true) {
-                        Ok(buf) => println!("  fresh-set-then-read -> {}", to_hex(&buf)),
-                        Err(e) => println!("  fresh-set-then-read -> {e}"),
-                    }
-                    let _ = CloseHandle(h0);
+            if d.vid == 0x373B
+                && in_len == 17
+                && let Some((h0, _)) = open_hid(&d.path)
+            {
+                let _ = HidD_SetNumInputBuffers(h0, 64);
+                let cmd = pad_report(build_compx_cmd(0x08, 17), out_len.max(17));
+                match hid_write_then_read(h0, &cmd, in_len, 1500, true) {
+                    Ok(buf) => println!("  fresh-set-then-read -> {}", to_hex(&buf)),
+                    Err(e) => println!("  fresh-set-then-read -> {e}"),
                 }
+                let _ = CloseHandle(h0);
             }
 
             let Some((handle, _)) = open_hid(&d.path) else {
@@ -849,28 +850,28 @@ pub fn scan() {
                 for cmd in 0u8..=0x20 {
                     let mut pkt = vec![0u8; out_len];
                     pkt[1] = cmd;
-                    if let Ok(buf) = hid_write_then_read(handle, &pkt, in_len, 280, true) {
-                        if parse_sonix_battery(&buf).is_some() || buf.iter().any(|&b| b != 0) {
-                            println!(
-                                "  cmd[1]={cmd:02X} batt={:?} {}",
-                                parse_sonix_battery(&buf),
-                                to_hex(&buf)
-                            );
-                        }
+                    if let Ok(buf) = hid_write_then_read(handle, &pkt, in_len, 280, true)
+                        && (parse_sonix_battery(&buf).is_some() || buf.iter().any(|&b| b != 0))
+                    {
+                        println!(
+                            "  cmd[1]={cmd:02X} batt={:?} {}",
+                            parse_sonix_battery(&buf),
+                            to_hex(&buf)
+                        );
                     }
                 }
                 if out_len >= 1 {
                     for cmd in 0u8..=0x10 {
                         let mut pkt = vec![0u8; out_len];
                         pkt[0] = cmd;
-                        if let Ok(buf) = hid_write_then_read(handle, &pkt, in_len, 280, true) {
-                            if buf.iter().any(|&b| b != 0) {
-                                println!(
-                                    "  rid={cmd:02X} batt={:?} {}",
-                                    parse_sonix_battery(&buf),
-                                    to_hex(&buf)
-                                );
-                            }
+                        if let Ok(buf) = hid_write_then_read(handle, &pkt, in_len, 280, true)
+                            && buf.iter().any(|&b| b != 0)
+                        {
+                            println!(
+                                "  rid={cmd:02X} batt={:?} {}",
+                                parse_sonix_battery(&buf),
+                                to_hex(&buf)
+                            );
                         }
                     }
                 }
@@ -1496,34 +1497,33 @@ pub(crate) fn probe_one(path: &str, query: bool) -> Result<Option<HidDevice>, St
             && access == "R/W"
             && attr.VendorID == 0x0C45
             && caps.UsagePage != 0xFF59
-        {
-            if let Some(pct) = query_eweadn_battery(
+            && let Some(pct) = query_eweadn_battery(
                 handle,
                 caps.InputReportByteLength,
                 caps.OutputReportByteLength,
-            ) {
-                battery = Some(pct);
-                note_live_battery(attr.VendorID, attr.ProductID, pct);
-                link_up = true;
-            }
+            )
+        {
+            battery = Some(pct);
+            note_live_battery(attr.VendorID, attr.ProductID, pct);
+            link_up = true;
         }
 
         // Logitech HID++ (Unifying/Lightspeed receivers, USB devices): the
         // battery lives behind feature queries, not a fixed vendor report.
-        if query && battery.is_none() && access == "R/W" && attr.VendorID == 0x046D {
-            if let Some(pct) = crate::hidpp::query_battery(
+        if query && battery.is_none() && access == "R/W" && attr.VendorID == 0x046D
+            && let Some(pct) = crate::hidpp::query_battery(
                 handle,
                 caps.InputReportByteLength,
                 caps.OutputReportByteLength,
                 attr.VendorID,
                 attr.ProductID,
-            ) {
-                battery = Some(pct);
-                if feature_hex.is_empty() {
-                    feature_hex = "hid++".into();
-                }
-                link_up = true;
+            )
+        {
+            battery = Some(pct);
+            if feature_hex.is_empty() {
+                feature_hex = "hid++".into();
             }
+            link_up = true;
         }
 
         if query && battery.is_none() && access == "R/W" && is_vendor_page(caps.UsagePage) {
@@ -1809,10 +1809,10 @@ pub(crate) unsafe fn query_via_battery(
         p
     }];
     for cmd in cmds {
-        if let Ok(buf) = hid_write_then_read(handle, &cmd, in_len, 1200, false) {
-            if let Some(pct) = parse_qmk_battery(&buf).or_else(|| parse_sonix_battery(&buf)) {
-                return Some(pct);
-            }
+        if let Ok(buf) = hid_write_then_read(handle, &cmd, in_len, 1200, false)
+            && let Some(pct) = parse_qmk_battery(&buf).or_else(|| parse_sonix_battery(&buf))
+        {
+            return Some(pct);
         }
     }
     None

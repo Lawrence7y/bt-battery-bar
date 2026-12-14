@@ -17,7 +17,7 @@
 [![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-已上架-0078D4?logo=microsoft&logoColor=white)](https://apps.microsoft.com/detail/9P6547H7G37P)
 [![Version](https://img.shields.io/badge/版本-0.1.3-2ea44f)](https://github.com/Lawrence7y/bt-battery-bar/releases)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d4?logo=windows11&logoColor=white)](#-支持的设备与协议)
-[![Rust](https://img.shields.io/badge/Rust-1.85%2B-dea584?logo=rust&logoColor=white)](https://rustup.rs)
+[![Rust](https://img.shields.io/badge/Rust-1.88%2B-dea584?logo=rust&logoColor=white)](https://rustup.rs)
 [![License](https://img.shields.io/github/license/Lawrence7y/bt-battery-bar?color=3fb650)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/Lawrence7y/bt-battery-bar?style=flat&color=f5c518)](https://github.com/Lawrence7y/bt-battery-bar/stargazers)
 [![CI](https://github.com/Lawrence7y/bt-battery-bar/actions/workflows/ci.yml/badge.svg)](https://github.com/Lawrence7y/bt-battery-bar/actions/workflows/ci.yml)
@@ -197,7 +197,7 @@ bt-battery-bar.exe feat       探测 HidD_GetFeature 特征报告（调试）
 
 ## 📦 从源码构建
 
-环境：Windows 10/11 x64 + [Rust](https://rustup.rs)（MSVC target，edition 2024 需 1.85+）+ VS2022 Build Tools。
+环境：Windows 10/11 x64 + [Rust](https://rustup.rs)（MSVC target，edition 2024 + let-chains 需 1.88+）+ VS2022 Build Tools。
 
 ```bash
 cd bt-battery-bar
