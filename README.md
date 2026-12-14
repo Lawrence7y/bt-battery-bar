@@ -20,8 +20,9 @@
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-dea584?logo=rust&logoColor=white)](https://rustup.rs)
 [![License](https://img.shields.io/github/license/Lawrence7y/bt-battery-bar?color=3fb650)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/Lawrence7y/bt-battery-bar?style=flat&color=f5c518)](https://github.com/Lawrence7y/bt-battery-bar/stargazers)
+[![CI](https://github.com/Lawrence7y/bt-battery-bar/actions/workflows/ci.yml/badge.svg)](https://github.com/Lawrence7y/bt-battery-bar/actions/workflows/ci.yml)
 [![Binary size](https://img.shields.io/badge/体积-约%200.5%20MB-informational)](#-特性一览)
-[![RAM](https://img.shields.io/badge/内存-空闲约%2010%20MB-informational)](#-特性一览)
+[![RAM](https://img.shields.io/badge/内存-私有约%205%20MB-informational)](#-特性一览)
 
 </div>
 
