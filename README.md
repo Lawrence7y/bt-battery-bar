@@ -1,20 +1,53 @@
-# BtBatteryBar
+<div align="center">
 
-在 Windows 任务栏查看耳机、鼠标、键盘和手柄的剩余电量。支持蓝牙与部分 2.4G 接收器，数据只在本机读取。
+# ⚡ BtBatteryBar
 
-[**从 Microsoft Store 安装**](https://apps.microsoft.com/detail/9P6547H7G37P) · [下载 GitHub 版本](https://github.com/Lawrence7y/bt-battery-bar/releases/latest) · [设备兼容性](#设备兼容性) · [隐私说明](PRIVACY.md)
+**在 Windows 任务栏内直接查看蓝牙与 2.4G 外设剩余电量，极轻无感常驻、纯本地运行。**
+
+<br>
+
+<a href="https://apps.microsoft.com/detail/9P6547H7G37P?mode=direct">
+  <img src="https://get.microsoft.com/images/zh-cn%20dark.svg" width="200" alt="从 Microsoft Store 下载 BtBatteryBar"/>
+</a>
+
+<br>
+
+[![CI](https://github.com/Lawrence7y/bt-battery-bar/actions/workflows/ci.yml/badge.svg)](https://github.com/Lawrence7y/bt-battery-bar/actions/workflows/ci.yml)
+[![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-5.0★%20·%20678%20Installs-0078D4?style=flat-square&logo=microsoft&logoColor=white)](https://apps.microsoft.com/detail/9P6547H7G37P)
+[![Conversion](https://img.shields.io/badge/Store%20自然转化率-18.84%25-16A34A?style=flat-square)](https://apps.microsoft.com/detail/9P6547H7G37P)
+[![Version](https://img.shields.io/badge/Release-v0.1.3-2ea44f?style=flat-square)](https://github.com/Lawrence7y/bt-battery-bar/releases/latest)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](#设备兼容性)
+[![Rust](https://img.shields.io/badge/Rust-1.88%2B-DEA584?style=flat-square&logo=rust&logoColor=white)](https://rustup.rs)
+[![Binary](https://img.shields.io/badge/单文件体积-~533%20KB-0EA5E9?style=flat-square)](#设计取舍与商店表现)
+[![RAM](https://img.shields.io/badge/私有内存-~5%20MB-0EA5E9?style=flat-square)](#设计取舍与商店表现)
+[![License](https://img.shields.io/github/license/Lawrence7y/bt-battery-bar?style=flat-square&color=3fb650)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/Lawrence7y/bt-battery-bar?style=flat-square&color=f5c518)](https://github.com/Lawrence7y/bt-battery-bar/stargazers)
+
+[**从 Microsoft Store 安装**](https://apps.microsoft.com/detail/9P6547H7G37P) · [下载 GitHub 版本](https://github.com/Lawrence7y/bt-battery-bar/releases/latest) · [设备兼容性](#设备兼容性) · [设计取舍](#设计取舍与商店表现) · [隐私说明](PRIVACY.md)
+
+</div>
+
+---
 
 | 显示设备名称和电量 | 节省空间的电池图标 |
 | --- | --- |
 | ![设备名与百分比](docs/btstrip-self.png) | ![电池图标与百分比](docs/btstrip-glyph.png) |
 
-**Windows 10 / 11 x64**　单文件约 **533 KB**。在 7 台设备在线、桌面缩放 150% 的测试环境中，私有内存约 5 MB，工作集约 23–24 MB。
+**Windows 10 / 11 x64**　纯原生 Rust / Win32 + WinRT GATT + HID，无运行库、无 Electron/WebView，单文件约 **533 KB**。在 7 台设备在线、桌面缩放 150% 的实测环境中，私有内存约 **5 MB**，工作集约 23–24 MB。
 
 ## 第一次使用
 
 1. 在 Windows 设置中配对蓝牙外设，或插入已适配的接收器，唤醒设备。
-2. 启动程序，任务栏右侧会出现电量条。左键单击可刷新，右键可选择显示样式和字号。
-3. 想暂时隐藏电量条时，单击托盘里的电池图标。再点一次即可恢复。
+2. 启动程序，任务栏右侧会出现电量条。左键单击可刷新，右键可选择显示样式、字号与设备短别名。
+3. 想暂时隐藏电量条时，单击托盘里的电池图标；再点一次即可恢复。
+
+## 设计取舍与商店表现
+
+- **真正嵌入任务栏而非悬浮遮挡**：拒绝“置顶悬浮窗”的捷径，通过 `WS_CHILD + SetParent` 嵌入 `Shell_TrayWnd`，不挡全屏视频/游戏、不被开始菜单覆盖，并配套 Explorer 重启自愈与安全降级。
+- **克制的视觉降噪**：默认“颜色只标异常”（正常中性色、低电量砖红、离线降灰），自动采样任务栏底色适配深浅壁纸；提供宽度仅 40% 的“纯电池图标 + 悬停提示”形态与设备短别名，解决任务栏拥挤痛点。
+- **Microsoft Store 真实自然表现**（2026-08-31 上架至 2026-12，Partner Center 后台实测，零买量）：
+  - **3.69K** 商店页曝光 → **678** 次商店安装（近 30 天新增 **301** 次），自然转化率 **18.84%**，安装成功率 **100%**，装后首启率 **76.8%**（526 / 685）；
+  - 覆盖中国（23.9%）、美国（11.6%）、德国、俄罗斯、英国、日本、巴西等多国市场，叠加 GitHub Release 下载累计 **870+ 次全渠道分发**，商店评分 **5.0**。
 
 ## 设备兼容性
 
