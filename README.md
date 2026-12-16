@@ -1,63 +1,65 @@
-<div align="center">
+# BtBatteryBar
 
-# ⚡ BtBatteryBar
+在 Windows 任务栏查看耳机、鼠标、键盘和手柄的剩余电量。支持蓝牙与部分 2.4G 接收器，数据只在本机读取。
 
-**任务栏上的设备电量中心 —— 在 Windows 任务栏内直接查看蓝牙 / 2.4G 设备电量**
+[**从 Microsoft Store 安装**](https://apps.microsoft.com/detail/9P6547H7G37P) · [下载 GitHub 版本](https://github.com/Lawrence7y/bt-battery-bar/releases/latest) · [设备兼容性](#设备兼容性) · [隐私说明](PRIVACY.md)
 
-轻量级原生工具（Rust / Win32 + WinRT GATT + HID），无运行时、无 Electron、无 WebView。
+| 显示设备名称和电量 | 节省空间的电池图标 |
+| --- | --- |
+| ![设备名与百分比](docs/btstrip-self.png) | ![电池图标与百分比](docs/btstrip-glyph.png) |
 
-<br>
+**Windows 10 / 11 x64**　单文件约 **533 KB**。在 7 台设备在线、桌面缩放 150% 的测试环境中，私有内存约 5 MB，工作集约 23–24 MB。
 
-<a href="https://apps.microsoft.com/detail/9P6547H7G37P?mode=direct">
-  <img src="https://get.microsoft.com/images/zh-cn%20dark.svg" width="220" alt="从 Microsoft Store 下载 BtBatteryBar"/>
-</a>
+## 第一次使用
 
-<br>
+1. 在 Windows 设置中配对蓝牙外设，或插入已适配的接收器，唤醒设备。
+2. 启动程序，任务栏右侧会出现电量条。左键单击可刷新，右键可选择显示样式和字号。
+3. 想暂时隐藏电量条时，单击托盘里的电池图标。再点一次即可恢复。
 
-[![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-已上架-0078D4?logo=microsoft&logoColor=white)](https://apps.microsoft.com/detail/9P6547H7G37P)
-[![Version](https://img.shields.io/badge/版本-0.1.3-2ea44f)](https://github.com/Lawrence7y/bt-battery-bar/releases)
-[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d4?logo=windows11&logoColor=white)](#-支持的设备与协议)
-[![Rust](https://img.shields.io/badge/Rust-1.88%2B-dea584?logo=rust&logoColor=white)](https://rustup.rs)
-[![License](https://img.shields.io/github/license/Lawrence7y/bt-battery-bar?color=3fb650)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/Lawrence7y/bt-battery-bar?style=flat&color=f5c518)](https://github.com/Lawrence7y/bt-battery-bar/stargazers)
-[![CI](https://github.com/Lawrence7y/bt-battery-bar/actions/workflows/ci.yml/badge.svg)](https://github.com/Lawrence7y/bt-battery-bar/actions/workflows/ci.yml)
-[![Binary size](https://img.shields.io/badge/体积-约%200.5%20MB-informational)](#-特性一览)
-[![RAM](https://img.shields.io/badge/内存-私有约%205%20MB-informational)](#-特性一览)
+## 设备兼容性
 
-</div>
+蓝牙设备需要提供电池服务。2.4G 设备能否读取电量取决于接收器协议，同品牌的不同型号也可能有差异。显示 `--` 表示暂时读不到电量，可能是设备离线或协议尚未适配。
 
----
+| 设备类型 | 读取方式 | 说明 |
+|---|---|---|
+| 蓝牙鼠标 / 键盘 / 手柄 | GATT 电池服务 (0x180F / 0x2A19) | 需先在系统设置中配对 |
+| 蓝牙耳机 | GATT 电池服务 | 需设备暴露电池服务 |
+| 罗技（Unifying / Lightspeed / USB 有线） | HID++ 2.0 特征查询 | Unified Battery / Battery Status / Battery Level Status |
+| Compx / ATK 2.4G 接收器 | HID 厂商报告 | report 0x08 / 命令 0x04 |
+| EWEADN / Sonix 三模键盘（前行者 X87 等） | 0x20 命令（FF60/MI_03） | 官方驱动同款协议，带校验和；dongle 心跳中的冻结电量字段已识别并忽略 |
 
-## 📖 项目简介
-
-**BtBatteryBar** 在**任务栏内部、紧挨右下角时钟/通知区域左侧**常驻一条迷你电量条，直接显示已连接的蓝牙和 2.4G 键鼠、耳机、手柄等设备的剩余电量；同时提供系统托盘图标与右键菜单。
-
-它解决一个简单却高频的痛点：**无线设备总在你最需要的时候没电**。有了它，电量信息始终在视野角落，鼠标没电再也不用等到会议中途。
-
-- 单文件原生二进制，体积约 **0.5 MB**（实测 533 KB，`opt-level="z"` + LTO + 静态 CRT）
-- 常驻内存实测约 **23–24 MB 工作集 / 约 5 MB 私有内存**（2560x1440@150%、7 台蓝牙+2.4G 设备在线时测得），轮询为稀疏短进程级操作，无 WebView
-- 读取走 Windows GATT **电池服务 (0x180F / 0x2A19)**、罗技 **HID++**、以及 2.4G 接收器的 HID 厂商报告，纯系统 API，无需额外驱动
-- **真正嵌入任务栏**：以 `WS_CHILD + SetParent` 挂到主任务栏 `Shell_TrayWnd` 上，是任务栏的一部分（不是屏幕坐标悬浮覆盖）；自动跟随任务栏位置/尺寸/DPI（Per-Monitor V2；150% 缩放下字号/间距按 1.5× 渲染，已实机验证）
-- **Explorer 重启自愈**：任务栏重建后自动重新嵌入，并保留用户原来的显示/隐藏偏好
-- **安全降级**：任务栏不存在或 `SetParent` 失败时，退化为独立的**非置顶浮动条**；只有降级模式才启用全屏自动隐藏
-
-## 🖼️ 预览
-
-<div align="center">
+<details>
+<summary>查看完整桌面截图（演示数据）</summary>
 
 ![BtBatteryBar 运行效果](msix/store/screenshot-1.png)
 
 *任务栏右下角：EDIFIER 耳机 58% · Xbox 手柄电量（demo 数据）*
 
-![迷你条特写（形态：名称 + 电量）](docs/btstrip-self.png)
+</details>
 
-*形态「名称 + 电量」特写：状态圆点 + 设备名 + 电量，无容器无色块*
+## 🛒 安装
 
-![迷你条特写（形态：电池图标）](docs/btstrip-glyph.png)
+### 方式一：Microsoft Store（推荐）⭐
 
-*形态「电池图标」特写：迷你电池字形 + 电量，设备名走悬停提示*
+BtBatteryBar 已上架 Microsoft Store，点击下方徽章或搜索「**BtBatteryBar**」安装：
 
-</div>
+<a href="https://apps.microsoft.com/detail/9P6547H7G37P?mode=direct">
+  <img src="https://get.microsoft.com/images/zh-cn%20dark.svg" width="200" alt="从 Microsoft Store 下载 BtBatteryBar"/>
+</a>
+
+商店版优势：微软重新签名、自动更新、可从「设置 → 应用」干净卸载。
+
+### 方式二：GitHub 下载
+
+以 [v0.1.3](https://github.com/Lawrence7y/bt-battery-bar/releases/tag/v0.1.3) 为例，请先解压下载的 ZIP 文件。
+
+| 版本 | 下载文件 | 解压后运行 |
+| --- | --- | --- |
+| 图形安装版，支持配置开机启动 | `bt-battery-bar-0.1.3-installer.zip` | `BtBatteryBar-Setup.exe` |
+| 便携版，直接运行 | `bt-battery-bar-0.1.3-setup.zip` | `bt-battery-bar.exe` |
+
+<details>
+<summary>功能清单、菜单与显示样式</summary>
 
 ## ✨ 特性一览
 
@@ -90,33 +92,6 @@
 - **溢出面板**：设备过多超出任务栏宽度时显示 `+n`，点击弹出完整设备列表
 - **全屏自动隐藏（仅降级浮动条）**：检测到前台全屏窗口（全屏视频 / 游戏）时自动隐藏浮动条，退出全屏立即恢复
 - **开机自启**：一键写入 HKCU Run，随系统启动
-
-## 🛒 安装
-
-### 方式一：Microsoft Store（推荐）⭐
-
-BtBatteryBar 已上架 Microsoft Store，点击下方徽章或搜索「**BtBatteryBar**」安装：
-
-<a href="https://apps.microsoft.com/detail/9P6547H7G37P?mode=direct">
-  <img src="https://get.microsoft.com/images/zh-cn%20dark.svg" width="200" alt="从 Microsoft Store 下载 BtBatteryBar"/>
-</a>
-
-商店版优势：微软重新签名、自动更新、可从「设置 → 应用」干净卸载。
-
-### 方式二：GitHub 下载
-
-前往 [Releases](https://github.com/Lawrence7y/bt-battery-bar/releases) 页面：
-
-- **图形安装包**（推荐）：下载 `BtBatteryBar-Setup.exe` 双击即可，纯 GUI 无命令行黑框，无需管理员权限；安装到 `%LOCALAPPDATA%\BtBatteryBar`，可勾选开机自启与安装后启动；支持静默参数 `/S`
-- **便携版**：下载 `bt-battery-bar.exe` 直接双击运行即可
-
-### 运行后
-
-1. 任务栏右侧出现迷你电量条，托盘出现电池图标。
-2. 迷你条 **左键单击 = 立即刷新**，**右键 = 菜单**。
-3. 托盘图标：**左键 = 显示/隐藏迷你条**，**右键 = 菜单**。
-
-> 💡 首次使用请先到 **设置 → 蓝牙和其他设备** 配对蓝牙键鼠/手柄，配对后才会出现在电量条上。
 
 ## 📋 菜单项
 
@@ -151,15 +126,15 @@ BtBatteryBar 已上架 Microsoft Store，点击下方徽章或搜索「**BtBatte
 - 状态圆点：绿 = 正常，琥珀 = 20–50%，砖红 = 低电量，灰 = 离线。
 - 条高与任务栏一致，嵌在通知区域左侧；设备装不下时末尾显示 `+n`（点击弹出完整设备面板）。
 
-## 🔌 支持的设备与协议
+</details>
 
-| 设备类型 | 读取方式 | 说明 |
-|---|---|---|
-| 蓝牙鼠标 / 键盘 / 手柄 | GATT 电池服务 (0x180F / 0x2A19) | 需先在系统设置中配对 |
-| 蓝牙耳机 | GATT 电池服务 | 需设备暴露电池服务 |
-| 罗技（Unifying / Lightspeed / USB 有线） | HID++ 2.0 特征查询 | Unified Battery / Battery Status / Battery Level Status |
-| Compx / ATK 2.4G 接收器 | HID 厂商报告 | report 0x08 / 命令 0x04 |
-| EWEADN / Sonix 三模键盘（前行者 X87 等） | 0x20 命令（FF60/MI_03） | 官方驱动同款协议，带校验和；dongle 心跳中的冻结电量字段已识别并忽略 |
+<details>
+<summary>实现方式、命令行与源码构建</summary>
+
+- 读取走 Windows GATT **电池服务 (0x180F / 0x2A19)**、罗技 **HID++**、以及 2.4G 接收器的 HID 厂商报告，纯系统 API，无需额外驱动
+- **真正嵌入任务栏**：以 `WS_CHILD + SetParent` 挂到主任务栏 `Shell_TrayWnd` 上，是任务栏的一部分（不是屏幕坐标悬浮覆盖）；自动跟随任务栏位置/尺寸/DPI（Per-Monitor V2；150% 缩放下字号/间距按 1.5× 渲染，已实机验证）
+- **Explorer 重启自愈**：任务栏重建后自动重新嵌入，并保留用户原来的显示/隐藏偏好
+- **安全降级**：任务栏不存在或 `SetParent` 失败时，退化为独立的**非置顶浮动条**；只有降级模式才启用全屏自动隐藏
 
 ## 🔧 工作原理
 
@@ -204,6 +179,8 @@ cd bt-battery-bar
 cargo build --release
 # 产出: target\release\bt-battery-bar.exe
 ```
+
+</details>
 
 ## ⚠️ 已知限制
 
