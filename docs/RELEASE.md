@@ -28,8 +28,8 @@ pwsh tools\pack-msix.ps1        # 商店包 msix\BtBatteryBar-<版本>.msix
 
 ```powershell
 git add -A
-git commit -m "Release 0.1.3: ..."      # 或用上一条准备信息
-git tag -a v0.1.3 -m "BtBatteryBar 0.1.3"
+git commit -m "Release 0.1.4: ..."      # 或用上一条准备信息
+git tag -a v0.1.4 -m "BtBatteryBar 0.1.4"
 ```
 
 检查一下要提交的内容里没有构建产物（`.gitignore` 已忽略 `target/`、`release/*.zip`、`msix/*.msix`、`msix/layout/*.exe`）：
@@ -52,9 +52,9 @@ Release 说明取自 `docs\release-notes\v<版本>.md`（UTF-8，可自由编辑
 > 只能由你操作：需要 Partner Center 账号（浏览器登录）。命令行工具（`msstore` CLI）未安装。
 
 1. 打开 <https://partner.microsoft.com/dashboard>，进入 **BtBatteryBar** 应用。
-2. **Packages → 上传新包**：选择 `msix\BtBatteryBar-0.1.3.0.msix`。
+2. **Packages → 上传新包**：选择 `msix\BtBatteryBar-0.1.4.0.msix`。
    - 商店会用你自己的证书重新签名，本地自签名只用于本地安装测试；
-   - 版本必须大于在架的 `0.1.1.0`（这就是本次打 `0.1.3.0` 的原因）。
+   - 版本必须大于在架的 `0.1.3.0`（这就是本次打 `0.1.4.0` 的原因）。
 3. 如提示，更新 **Store listing**（文案与素材见 `STORE-LISTING.md`，图片在 `msix/store/`）。
 4. 提交审核 → 通过后商店用户自动更新。
 
@@ -67,7 +67,7 @@ Release 说明取自 `docs\release-notes\v<版本>.md`（UTF-8，可自由编辑
 # 商店页（审核通过后）
 start https://apps.microsoft.com/detail/9P6547H7G37P
 # Release 页
-gh release view v0.1.3 --web
+gh release view v0.1.4 --web
 ```
 
 ---

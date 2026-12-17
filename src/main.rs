@@ -19,6 +19,7 @@ mod draw;
 mod hid;
 mod hidpp;
 mod hidwatch;
+mod i18n;
 mod icon;
 mod model;
 mod rename;
@@ -27,6 +28,8 @@ mod theme;
 mod winsys;
 
 fn main() {
+    // 启动时按系统当前用户 UI 语言选定中文/英文（进程内沿用）。
+    i18n::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     attach_parent_console(&args);
 
@@ -174,7 +177,10 @@ fn activate_running_instance() {
         }
         MessageBoxW(
             None,
-            w!("BtBatteryBar 已经在运行。\n\n电量条应该在任务栏右下角（托盘左侧）；\n如果看不到，检查托盘图标是否被折叠，\n或右键电量条打开菜单。"),
+            crate::tw!(
+                "BtBatteryBar 已经在运行。\n\n电量条应该在任务栏右下角（托盘左侧）；\n如果看不到，检查托盘图标是否被折叠，\n或右键电量条打开菜单。",
+                "BtBatteryBar is already running.\n\nThe battery strip should be at the bottom-right of the taskbar\n(left of the tray area). If you don't see it, check whether the\ntray icon is collapsed, or right-click the strip to open its menu."
+            ),
             w!("BtBatteryBar"),
             MB_OK | MB_ICONINFORMATION,
         );

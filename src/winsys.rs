@@ -3,18 +3,20 @@
 //! 这里全部是**无状态**的自由函数（`App` 之外），从 `app.rs` 拆出来的原因是
 //! 那边已经 4000 行，而这些代码与窗口生命周期无关，可以独立阅读和测试。
 
-
 use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, ScreenToClient,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO};
-use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+    RegSetValueExW,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect, HMENU, IsIconic,
-    MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP, MF_STRING, SPI_GETWORKAREA, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    AppendMenuW, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect,
+    HMENU, IsIconic, MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP, MF_STRING, SPI_GETWORKAREA,
+    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -228,7 +230,6 @@ pub(crate) fn is_fullscreen_app_active(own_hwnd: HWND) -> bool {
     }
 }
 
-
 pub(crate) fn fill_wchars(buf: &mut [u16], s: &str, max: usize) {
     let cap = buf.len().min(max);
     for (i, c) in s.encode_utf16().take(cap.saturating_sub(1)).enumerate() {
@@ -244,12 +245,14 @@ pub(crate) fn checked_flag(on: bool) -> MENU_ITEM_FLAGS {
 }
 
 /// 字号档位的菜单文案。
+///
+/// `PCWSTR` 指向 `tw!` 的编译期静态字面量（见 `i18n`）。
 pub(crate) fn preset_label(pct: u32) -> PCWSTR {
     match pct {
-        80 => w!("小"),
-        100 => w!("标准"),
-        120 => w!("大"),
-        _ => w!("特大"),
+        80 => crate::tw!("小", "Small"),
+        100 => crate::tw!("标准", "Standard"),
+        120 => crate::tw!("大", "Large"),
+        _ => crate::tw!("特大", "Extra Large"),
     }
 }
 
@@ -326,6 +329,37 @@ pub(crate) fn max_strip_width() -> i32 {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
         ((wa.right - wa.left) * 70) / 100
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 菜单文案的语言切换（纯函数，不需窗口）。
+#[cfg(test)]
+mod preset_label_tests {
+    use super::preset_label;
+    use crate::i18n::with_lang;
+
+    fn text(pct: u32) -> String {
+        // SAFETY: preset_label 返回 w! 编译期静态宽字符串，NUL 结尾且全程有效。
+        unsafe { preset_label(pct).to_string().unwrap() }
+    }
+
+    #[test]
+    fn preset_labels_follow_language() {
+        with_lang(true, || {
+            assert_eq!(text(80), "小");
+            assert_eq!(text(100), "标准");
+            assert_eq!(text(120), "大");
+            assert_eq!(text(140), "特大");
+            assert_eq!(text(999), "特大");
+        });
+        with_lang(false, || {
+            assert_eq!(text(80), "Small");
+            assert_eq!(text(100), "Standard");
+            assert_eq!(text(120), "Large");
+            assert_eq!(text(140), "Extra Large");
+            assert_eq!(text(999), "Extra Large");
+        });
     }
 }
 

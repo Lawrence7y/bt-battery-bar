@@ -1,6 +1,5 @@
 //! HID (2.4G/USB receiver) battery layer.
 #![allow(unsafe_op_in_unsafe_fn)]
-
 // `unsafe_op_in_unsafe_fn`（edition 2024 默认 warn）在这里被有意整体关闭：
 // 本模块的 `unsafe fn` 都是"整个函数体就是一层 raw Win32 调用"的薄封装，
 // 逐个操作加 `unsafe {}` 不会带来任何额外保证，只会在每个函数里再套一层。
@@ -60,6 +59,76 @@ const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 /// polls that consume the queued packet and then see an empty HID buffer.
 const SONIX_LINK_TTL: Duration = Duration::from_secs(90);
 
+/// 主动轮询的额外品牌 2.4G 耳机接收器：10s 查询一次，连续 3 次没有可信回复
+/// （约 30s）或链路 TTL 过期就判定失联，不沿用旧电量。每个请求写入使用现有
+/// `overlapped_write` 的 1000ms（TRANSACT_MS）超时；每次应答读取阶段总预算 800ms、
+/// 最多读取 4 次，避免占用 HID 通道。
+pub(crate) const HEADSET_PERIOD: Duration = Duration::from_secs(10);
+pub(crate) const HEADSET_MISS_LIMIT: u32 = 3;
+pub(crate) const HEADSET_LINK_TTL: Duration = Duration::from_secs(30);
+const HEADSET_IO_TIMEOUT_MS: u32 = 800;
+const HEADSET_MAX_READS: usize = 4;
+const HEADSET_MAX_REPORT_LEN: u16 = 65;
+
+// 协议事实来源见 docs/RECEIVERS.md（Linux kernel 驱动、HeadsetControl 与
+// 公开抓包记录）。这里只实现只读电量查询，不发送任何配置/写入命令。
+const STEELSERIES_VID: u16 = 0x1038;
+const STEELSERIES_ARCTIS_7_2019_PID: u16 = 0x12AD;
+const STEELSERIES_USAGE_PAGE: u16 = 0xFF43;
+const STEELSERIES_USAGE: u16 = 0x0202;
+const STEELSERIES_INTERFACE: u8 = 5;
+const STEELSERIES_CMD_HEADER: u8 = 0x06;
+const STEELSERIES_CMD_CONNECTION: u8 = 0x14;
+const STEELSERIES_CMD_BATTERY: u8 = 0x18;
+const STEELSERIES_CONNECTED: u8 = 0x03;
+
+const CORSAIR_VID: u16 = 0x1B1C;
+const CORSAIR_VOID_WIRELESS_PIDS: &[u16] = &[
+    0x0A0C, 0x0A2B, 0x1B23, 0x1B25, 0x1B27, // Void Wireless
+    0x0A14, 0x0A16, 0x0A1A, // Void Pro Wireless
+    0x0A51, 0x0A55, 0x0A75, // Void Elite Wireless
+];
+const CORSAIR_USAGE_PAGE: u16 = 0xFFC5;
+const CORSAIR_USAGE: u16 = 0x0001;
+const CORSAIR_INTERFACE: u8 = 3;
+const CORSAIR_STATUS_REPORT_ID: u8 = 0x64;
+const CORSAIR_STATUS_REQUEST_ID: u8 = 0xC9;
+const CORSAIR_CONNECTED: u8 = 177;
+
+const HYPERX_VID: u16 = 0x03F0;
+const HYPERX_CLOUD_3S_WIRELESS_PID: u16 = 0x02CC;
+const HYPERX_USAGE_PAGE: u16 = 0x01C0;
+const HYPERX_USAGE: u16 = 0x0001;
+const HYPERX_INTERFACE: u8 = 3;
+const HYPERX_REPORT_ID: u8 = 0x0C;
+const HYPERX_REPORT_LEN: u16 = 64;
+const HYPERX_OP_LINK: u8 = 0x02;
+const HYPERX_OP_BATTERY: u8 = 0x06;
+const HYPERX_LINK_CONNECTED: u8 = 0x02;
+
+/// 额外品牌 2.4G 耳机接收器的协议类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeadsetProtocol {
+    SteelSeriesArctis7,
+    CorsairVoid,
+    HyperXCloud3S,
+}
+
+/// 一帧有效状态应答的解析结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadsetLink {
+    Offline,
+    Battery(u8),
+}
+
+/// watcher 对一次查询的处置：`NoReply` 不算断连，由连续失败计数/TTL 判定失联。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeadsetQuery {
+    Battery(u8),
+    Offline,
+    NoReply,
+}
+
 /// (VID, PID) 维度的电量缓存：值为 (百分比, 写入时刻)。
 /// 抽成别名只是因为 `LazyLock<Mutex<HashMap<(u16, u16), (u8, Instant)>>>`
 /// 在签名里太长，三处静态变量各写一遍难读。
@@ -70,6 +139,16 @@ static BATTERY_CACHE: LazyLock<Mutex<VidPidBatteryCache>> =
 static LIVE_LINKS: LazyLock<Mutex<HashMap<(u16, u16), LiveLink>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static HAD_X87_WIRED: AtomicBool = AtomicBool::new(false);
+
+/// 测试中共享的 LIVE_LINKS / BATTERY_CACHE / HAD_X87_WIRED 状态互斥锁：
+/// 既有测试里的 `LIVE_LINKS.clear()` 会清空整张表，必须和新回归测试串行。
+#[cfg(test)]
+static GLOBAL_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn global_state_guard() -> std::sync::MutexGuard<'static, ()> {
+    GLOBAL_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Per-receiver RF/wired link remembered across HID polls and the watcher.
 #[derive(Clone, Debug, Default)]
@@ -125,6 +204,55 @@ pub(crate) fn note_live_battery(vid: u16, pid: u16, pct: u8) {
     }
 }
 
+/// watcher 子线程写回电量时在 LIVE_LINKS 锁内复查 `stop`：
+/// 路径被移除/新监听替换后，老 child 即使 IO 刚返回也不能把旧电量写回去。
+pub(crate) fn note_live_battery_checked(vid: u16, pid: u16, pct: u8, stop: &AtomicBool) -> bool {
+    let now = Instant::now();
+    let Ok(mut map) = LIVE_LINKS.lock() else {
+        return false;
+    };
+    if stop.load(Ordering::SeqCst) {
+        return false;
+    }
+    map.entry((vid, pid)).or_default().on_battery(pct, now);
+    if let Ok(mut cache) = BATTERY_CACHE.lock() {
+        cache.insert((vid, pid), (pct, now));
+    }
+    true
+}
+
+/// 新耳机协议明确报告失联（或连续查询失败）时立即清掉链路与缓存，
+/// 避免 overlay_live / apply_battery_cache 继续沿用旧电量。
+pub(crate) fn note_live_offline(vid: u16, pid: u16) {
+    let _ = clear_live_link(vid, pid, None);
+}
+
+/// 同 note_live_offline，但在 LIVE_LINKS 锁内复查 `stop`：已移除的老 child
+/// 不能把新监听刚写入的电量/链路清掉。
+pub(crate) fn note_live_offline_checked(vid: u16, pid: u16, stop: &AtomicBool) -> bool {
+    clear_live_link(vid, pid, Some(stop))
+}
+
+fn clear_live_link(vid: u16, pid: u16, stop: Option<&AtomicBool>) -> bool {
+    let Ok(mut map) = LIVE_LINKS.lock() else {
+        return false;
+    };
+    if let Some(stop) = stop
+        && stop.load(Ordering::SeqCst)
+    {
+        return false;
+    }
+    if let Some(link) = map.get_mut(&(vid, pid)) {
+        link.battery = None;
+        link.last_rf = None;
+        link.wired = false;
+    }
+    if let Ok(mut cache) = BATTERY_CACHE.lock() {
+        cache.remove(&(vid, pid));
+    }
+    true
+}
+
 pub(crate) fn overlay_live(raw: &mut [HidDevice]) {
     let Ok(map) = LIVE_LINKS.lock() else {
         return;
@@ -134,7 +262,14 @@ pub(crate) fn overlay_live(raw: &mut [HidDevice]) {
         let Some(link) = map.get(&(d.vid, d.pid)) else {
             continue;
         };
-        if link.connected(now, SONIX_LINK_TTL) {
+        // 新耳机协议每 10s 主动查询一次，TTL 用更短的 30s；Sonix 是被动推送，
+        // 保留 90s 以免把空队列误判成断连。
+        let ttl = if headset_protocol_by_ids(d.vid, d.pid).is_some() {
+            HEADSET_LINK_TTL
+        } else {
+            SONIX_LINK_TTL
+        };
+        if link.connected(now, ttl) {
             d.link_up = true;
             if d.battery.is_none() {
                 d.battery = link.battery;
@@ -1040,13 +1175,20 @@ pub fn looks_like_24g_product(product: &str) -> bool {
 }
 
 pub fn skip_noise(product: &str, path: &str, members: &[(u16, u16)]) -> bool {
+    skip_noise_inner(product, path, members, false)
+}
+
+/// `allow_audio` 只给已支持的耳机接收器用：厂商常把产品名写成
+/// “... Wireless Audio Device”，现有的通用 audio 噪声规则会把它整组跳过，
+/// 从而遮蔽掉明确 VID/PID + 集合约束的新支持。
+fn skip_noise_inner(product: &str, path: &str, members: &[(u16, u16)], allow_audio: bool) -> bool {
     let p = product.to_lowercase();
     let h = path.to_lowercase();
     if p.contains("virtual")
         || p.contains("hidi2c")
         || p.contains("camera")
         || p.contains("webcam")
-        || p.contains("audio")
+        || (!allow_audio && p.contains("audio"))
     {
         return true;
     }
@@ -1063,7 +1205,13 @@ pub fn include_receiver(
     path: &str,
     members: &[(u16, u16)],
 ) -> bool {
-    if members.is_empty() || skip_noise(product, path, members) {
+    if members.is_empty() {
+        return false;
+    }
+    if headset_protocol_by_ids(vid, pid).is_some() {
+        return !skip_noise_inner(product, path, members, true);
+    }
+    if skip_noise(product, path, members) {
         return false;
     }
     // Sonix VID 0x0C45 is used by both the 前行者 X87 2.4G dongle (PID FEFE)
@@ -1099,6 +1247,11 @@ pub fn friendly_product(vid: u16, pid: u16, product: &str) -> String {
     match (vid, pid) {
         (0x0C45, 0xFEFE) => "前行者 X87 2.4G".into(),
         (0x0C45, 0x8006) => "前行者 X87 有线".into(),
+        (STEELSERIES_VID, STEELSERIES_ARCTIS_7_2019_PID) => "SteelSeries Arctis 7 (2019)".into(),
+        (CORSAIR_VID, 0x0A0C | 0x0A2B | 0x1B23 | 0x1B25 | 0x1B27) => "Corsair Void Wireless".into(),
+        (CORSAIR_VID, 0x0A14 | 0x0A16 | 0x0A1A) => "Corsair Void Pro Wireless".into(),
+        (CORSAIR_VID, 0x0A51 | 0x0A55 | 0x0A75) => "Corsair Void Elite Wireless".into(),
+        (HYPERX_VID, HYPERX_CLOUD_3S_WIRELESS_PID) => "HyperX Cloud III S Wireless".into(),
         _ => product.trim().to_string(),
     }
 }
@@ -1110,13 +1263,14 @@ pub fn display_name(product: &str, kind: &str) -> String {
 
 pub fn display_name_for(vid: u16, pid: u16, product: &str, kind: &str) -> String {
     let p = friendly_product(vid, pid, product);
-    let kind_cn = match kind {
-        "Keyboard" => "键盘",
-        "Mouse" => "鼠标",
-        _ => "设备",
+    let kind_label = match kind {
+        "Keyboard" => crate::i18n::tr("键盘", "keyboard"),
+        "Mouse" => crate::i18n::tr("鼠标", "mouse"),
+        "Headset" => crate::i18n::tr("耳机", "headset"),
+        _ => crate::i18n::tr("设备", "device"),
     };
     if p.is_empty() {
-        return format!("2.4G {kind_cn}");
+        return format!("2.4G {kind_label}");
     }
     let pl = p.to_lowercase();
     let already = match kind {
@@ -1124,12 +1278,26 @@ pub fn display_name_for(vid: u16, pid: u16, product: &str, kind: &str) -> String
         "Mouse" => pl.contains("mouse") || p.contains("鼠标"),
         _ => true,
     };
-    if already { p } else { format!("{p} {kind_cn}") }
+    if already {
+        p
+    } else {
+        format!("{p} {kind_label}")
+    }
 }
 
 /// 2.4G dongles often expose both keyboard and mouse collections.
 /// Show the real device: ATK receiver → mouse, Sonix/EWEADN → keyboard.
+#[allow(dead_code)]
 pub fn emit_kinds(vid: u16, members: &[(u16, u16)]) -> Vec<&'static str> {
+    emit_kinds_for(vid, 0, members)
+}
+
+pub fn emit_kinds_for(vid: u16, pid: u16, members: &[(u16, u16)]) -> Vec<&'static str> {
+    // 已支持的耳机接收器只显示一个 Headset 类别：任意一条结果若把耳机误标成
+    // Mouse/Keyboard，设置项与图标都会错。
+    if headset_protocol_by_ids(vid, pid).is_some() {
+        return vec!["Headset"];
+    }
     let kinds = receiver_kinds(members);
     match vid {
         0x373B if kinds.contains(&"Mouse") => vec!["Mouse"],
@@ -1337,6 +1505,301 @@ pub fn parse_qmk_battery(report: &[u8]) -> Option<u8> {
     (pct <= 100).then_some(pct)
 }
 
+// ---------------------------------------------------------------------------
+// 额外品牌 2.4G 无线耳机接收器（SteelSeries / Corsair / HyperX）
+//
+// 只依据公开的 Linux kernel 驱动与 HeadsetControl 的协议事实独立实现，
+// 只读电量查询；来源、VID/PID、集合约束与验证限制见 docs/RECEIVERS.md。
+// ---------------------------------------------------------------------------
+
+/// 从 Windows HID 路径解析 USB interface 号（`&mi_05` / `&mi_03`）。
+pub fn hid_path_interface(path: &str) -> Option<u8> {
+    let lower = path.to_ascii_lowercase();
+    let idx = lower.find("&mi_")?;
+    let rest = lower.get(idx + 4..)?;
+    u8::from_str_radix(rest.get(..2)?, 16).ok()
+}
+
+pub fn headset_protocol_by_ids(vid: u16, pid: u16) -> Option<HeadsetProtocol> {
+    match (vid, pid) {
+        (STEELSERIES_VID, STEELSERIES_ARCTIS_7_2019_PID) => {
+            Some(HeadsetProtocol::SteelSeriesArctis7)
+        }
+        (CORSAIR_VID, pid) if CORSAIR_VOID_WIRELESS_PIDS.contains(&pid) => {
+            Some(HeadsetProtocol::CorsairVoid)
+        }
+        (HYPERX_VID, HYPERX_CLOUD_3S_WIRELESS_PID) => Some(HeadsetProtocol::HyperXCloud3S),
+        _ => None,
+    }
+}
+
+/// 严格按 VID/PID + HID usage page/usage + USB interface + 报告长度匹配：
+/// 同一接收器的其他 HID 集合（consumer/audio、其它 vendor page）不会被误当成电池通道。
+pub(crate) fn headset_protocol_for_collection(
+    vid: u16,
+    pid: u16,
+    path: &str,
+    usage_page: u16,
+    usage: u16,
+    input_len: u16,
+    output_len: u16,
+) -> Option<HeadsetProtocol> {
+    let proto = headset_protocol_by_ids(vid, pid)?;
+    let iface = hid_path_interface(path);
+    let ok = match proto {
+        HeadsetProtocol::SteelSeriesArctis7 => {
+            usage_page == STEELSERIES_USAGE_PAGE
+                && usage == STEELSERIES_USAGE
+                && iface == Some(STEELSERIES_INTERFACE)
+                && (3..=64).contains(&input_len)
+                && (2..=HEADSET_MAX_REPORT_LEN).contains(&output_len)
+        }
+        HeadsetProtocol::CorsairVoid => {
+            usage_page == CORSAIR_USAGE_PAGE
+                && usage == CORSAIR_USAGE
+                && iface == Some(CORSAIR_INTERFACE)
+                && (5..=64).contains(&input_len)
+                && (2..=HEADSET_MAX_REPORT_LEN).contains(&output_len)
+        }
+        HeadsetProtocol::HyperXCloud3S => {
+            usage_page == HYPERX_USAGE_PAGE
+                && usage == HYPERX_USAGE
+                && iface == Some(HYPERX_INTERFACE)
+                && (7..=HYPERX_REPORT_LEN).contains(&input_len)
+                && output_len == HYPERX_REPORT_LEN
+        }
+    };
+    ok.then_some(proto)
+}
+
+pub(crate) fn headset_protocol_for_device(d: &HidDevice) -> Option<HeadsetProtocol> {
+    headset_protocol_for_collection(
+        d.vid,
+        d.pid,
+        &d.path,
+        d.usage_page,
+        d.usage,
+        d.input_len,
+        d.output_len,
+    )
+}
+
+/// SteelSeries legacy 输出报告：`06 <cmd> 00...`，长度对齐集合的 OutputReportByteLength。
+pub fn build_steelseries_request(subtype: u8, output_len: u16) -> Vec<u8> {
+    let mut report = vec![0u8; (output_len as usize).max(2)];
+    report[0] = STEELSERIES_CMD_HEADER;
+    report[1] = subtype;
+    report
+}
+
+/// `06 14 <state> ...`：`03` 表示耳机已连接到发射器。
+pub fn parse_steelseries_connection(report: &[u8]) -> Option<bool> {
+    if report.len() < 3
+        || report[0] != STEELSERIES_CMD_HEADER
+        || report[1] != STEELSERIES_CMD_CONNECTION
+    {
+        return None;
+    }
+    Some(report[2] == STEELSERIES_CONNECTED)
+}
+
+/// `06 18 <percent> ...`：直接百分比；内核对偶尔的高报钳到 100。
+pub fn parse_steelseries_battery(report: &[u8]) -> Option<u8> {
+    if report.len() < 3
+        || report[0] != STEELSERIES_CMD_HEADER
+        || report[1] != STEELSERIES_CMD_BATTERY
+    {
+        return None;
+    }
+    Some(report[2].min(100))
+}
+
+/// Corsair Void 系列请求：输出报告 `C9 64`（report id 0xC9，请求 0x64 状态报告），
+/// 其余字节按集合 OutputReportByteLength 补零（与 Windows hidapi 行为一致）。
+pub fn build_corsair_void_request(output_len: u16) -> Vec<u8> {
+    let mut report = vec![0u8; (output_len as usize).max(2)];
+    report[0] = CORSAIR_STATUS_REQUEST_ID;
+    report[1] = CORSAIR_STATUS_REPORT_ID;
+    report
+}
+
+/// 5 字节状态报告：`64 <btn> <cap|mic> <conn> <status>`。
+/// 只有 `conn == 177` 才是无线耳机在线；`status == 0` 或连接状态不是 177 视为离线。
+pub fn parse_corsair_void_status(report: &[u8]) -> Option<HeadsetLink> {
+    if report.len() < 5 || report[0] != CORSAIR_STATUS_REPORT_ID {
+        return None;
+    }
+    if report[3] != CORSAIR_CONNECTED || report[4] == 0 {
+        return Some(HeadsetLink::Offline);
+    }
+    // 1 正常 / 2 低 / 3 告急 / 4 充满 / 5 充电中（3 在内核驱动里也是有效状态）。
+    if !(1..=5).contains(&report[4]) {
+        return None;
+    }
+    let pct = report[2] & 0x7F; // bit7 是麦克风抬起标志，不是电量
+    if pct > 100 {
+        return None;
+    }
+    Some(HeadsetLink::Battery(pct))
+}
+
+/// HyperX Cloud III S Wireless 64 字节输出报告：`0c 02 03 01 00 <opcode> 00...`。
+pub fn build_hyperx_cloud3s_request(opcode: u8, output_len: u16) -> Vec<u8> {
+    let mut report = vec![0u8; (output_len as usize).max(7)];
+    report[0] = HYPERX_REPORT_ID;
+    report[1] = 0x02;
+    report[2] = 0x03;
+    report[3] = 0x01; // read
+    report[5] = opcode;
+    report
+}
+
+fn parse_hyperx_cloud3s_response(report: &[u8], opcode: u8) -> Option<u8> {
+    if report.len() < 7
+        || report[0] != HYPERX_REPORT_ID
+        || report[3] != 0x01 // read
+        || report[5] != opcode
+    {
+        return None;
+    }
+    Some(report[6])
+}
+
+/// 0x02 链路查询：byte6 = 0x02 已连接，0x00 耳机未开机。
+pub fn parse_hyperx_cloud3s_link(report: &[u8]) -> Option<bool> {
+    match parse_hyperx_cloud3s_response(report, HYPERX_OP_LINK)? {
+        HYPERX_LINK_CONNECTED => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+/// 0x06 电量查询：byte6 为 0..=100 百分比；0xFF 表示耳机未连接/无值。
+pub fn parse_hyperx_cloud3s_battery(report: &[u8]) -> Option<HeadsetLink> {
+    let value = parse_hyperx_cloud3s_response(report, HYPERX_OP_BATTERY)?;
+    match value {
+        0..=100 => Some(HeadsetLink::Battery(value)),
+        0xFF => Some(HeadsetLink::Offline),
+        _ => None,
+    }
+}
+
+/// 清掉陈旧队列后写一条输出报告；只用带 TRANSACT_MS 超时的异步
+/// `overlapped_write`，不退回没有截止时间的同步 HidD_SetOutputReport。
+/// 返回 true 仅当写入确实完成。
+unsafe fn flush_write_output(handle: HANDLE, report: &[u8]) -> bool {
+    let _ = HidD_FlushQueue(handle);
+    overlapped_write(handle, report).is_ok()
+}
+
+/// 在单次 800ms 读取预算内最多读 HEADSET_MAX_READS 次，跳过不匹配的报文。
+unsafe fn read_headset_until<T>(
+    handle: HANDLE,
+    input_len: u16,
+    parse: impl Fn(&[u8]) -> Option<T>,
+) -> Option<T> {
+    let deadline = Instant::now() + Duration::from_millis(HEADSET_IO_TIMEOUT_MS as u64);
+    for _ in 0..HEADSET_MAX_READS {
+        let remain = deadline.checked_duration_since(Instant::now())?;
+        if remain.is_zero() {
+            break;
+        }
+        let ms = remain.as_millis().clamp(1, HEADSET_IO_TIMEOUT_MS as u128) as u32;
+        match overlapped_read(handle, input_len as usize, ms) {
+            Ok(buf) => {
+                if let Some(v) = parse(&buf) {
+                    return Some(v);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+unsafe fn query_headset_steelseries(
+    handle: HANDLE,
+    input_len: u16,
+    output_len: u16,
+) -> HeadsetQuery {
+    let conn_cmd = build_steelseries_request(STEELSERIES_CMD_CONNECTION, output_len);
+    if !flush_write_output(handle, &conn_cmd) {
+        return HeadsetQuery::NoReply;
+    }
+    let Some(connected) = read_headset_until(handle, input_len, parse_steelseries_connection)
+    else {
+        return HeadsetQuery::NoReply;
+    };
+    if !connected {
+        return HeadsetQuery::Offline;
+    }
+    // 内核修复（docs/RECEIVERS.md）：必须等连接应答后再发 0x06 0x18，否则发射器
+    // 会把迟到的连接应答改标签成 0x18，把连接状态 0x03 误读成 3%。
+    let batt_cmd = build_steelseries_request(STEELSERIES_CMD_BATTERY, output_len);
+    if !flush_write_output(handle, &batt_cmd) {
+        return HeadsetQuery::NoReply;
+    }
+    match read_headset_until(handle, input_len, parse_steelseries_battery) {
+        Some(pct) => HeadsetQuery::Battery(pct),
+        None => HeadsetQuery::NoReply,
+    }
+}
+
+unsafe fn query_headset_corsair(handle: HANDLE, input_len: u16, output_len: u16) -> HeadsetQuery {
+    let cmd = build_corsair_void_request(output_len);
+    if !flush_write_output(handle, &cmd) {
+        return HeadsetQuery::NoReply;
+    }
+    match read_headset_until(handle, input_len, parse_corsair_void_status) {
+        Some(HeadsetLink::Battery(pct)) => HeadsetQuery::Battery(pct),
+        Some(HeadsetLink::Offline) => HeadsetQuery::Offline,
+        None => HeadsetQuery::NoReply,
+    }
+}
+
+unsafe fn query_headset_hyperx(handle: HANDLE, input_len: u16, output_len: u16) -> HeadsetQuery {
+    let link_cmd = build_hyperx_cloud3s_request(HYPERX_OP_LINK, output_len);
+    if !flush_write_output(handle, &link_cmd) {
+        return HeadsetQuery::NoReply;
+    }
+    let Some(connected) = read_headset_until(handle, input_len, parse_hyperx_cloud3s_link) else {
+        return HeadsetQuery::NoReply;
+    };
+    if !connected {
+        return HeadsetQuery::Offline;
+    }
+    let batt_cmd = build_hyperx_cloud3s_request(HYPERX_OP_BATTERY, output_len);
+    if !flush_write_output(handle, &batt_cmd) {
+        return HeadsetQuery::NoReply;
+    }
+    match read_headset_until(handle, input_len, parse_hyperx_cloud3s_battery) {
+        Some(HeadsetLink::Battery(pct)) => HeadsetQuery::Battery(pct),
+        Some(HeadsetLink::Offline) => HeadsetQuery::Offline,
+        None => HeadsetQuery::NoReply,
+    }
+}
+
+/// 对已严格匹配的耳机集合执行一次有界只读电量查询。
+pub(crate) unsafe fn query_headset_battery(
+    handle: HANDLE,
+    protocol: HeadsetProtocol,
+    input_len: u16,
+    output_len: u16,
+) -> HeadsetQuery {
+    if !(1..=HEADSET_MAX_REPORT_LEN).contains(&input_len)
+        || !(2..=HEADSET_MAX_REPORT_LEN).contains(&output_len)
+    {
+        return HeadsetQuery::NoReply;
+    }
+    match protocol {
+        HeadsetProtocol::SteelSeriesArctis7 => {
+            query_headset_steelseries(handle, input_len, output_len)
+        }
+        HeadsetProtocol::CorsairVoid => query_headset_corsair(handle, input_len, output_len),
+        HeadsetProtocol::HyperXCloud3S => query_headset_hyperx(handle, input_len, output_len),
+    }
+}
+
 fn collections_to_devices(raw: &[HidDevice]) -> Vec<Device> {
     let mut groups: HashMap<(u16, u16), Vec<&HidDevice>> = HashMap::new();
     for d in raw {
@@ -1358,7 +1821,7 @@ fn collections_to_devices(raw: &[HidDevice]) -> Vec<Device> {
         let battery = members.iter().find_map(|m| m.battery);
         let wired = pid == 0x8006;
         let link = wired || members.iter().any(|m| m.link_up);
-        let kinds = emit_kinds(vid, &usages);
+        let kinds = emit_kinds_for(vid, pid, &usages);
         for kind in kinds {
             out.push(Device {
                 name: display_name_for(vid, pid, &product, kind),
@@ -1510,7 +1973,10 @@ pub(crate) fn probe_one(path: &str, query: bool) -> Result<Option<HidDevice>, St
 
         // Logitech HID++ (Unifying/Lightspeed receivers, USB devices): the
         // battery lives behind feature queries, not a fixed vendor report.
-        if query && battery.is_none() && access == "R/W" && attr.VendorID == 0x046D
+        if query
+            && battery.is_none()
+            && access == "R/W"
+            && attr.VendorID == 0x046D
             && let Some(pct) = crate::hidpp::query_battery(
                 handle,
                 caps.InputReportByteLength,
@@ -1524,6 +1990,43 @@ pub(crate) fn probe_one(path: &str, query: bool) -> Result<Option<HidDevice>, St
                 feature_hex = "hid++".into();
             }
             link_up = true;
+        }
+
+        // 额外品牌 2.4G 耳机接收器（SteelSeries / Corsair / HyperX）：
+        // 按 VID/PID + usage page/usage + interface + 报告长度严格匹配后，
+        // 在同一 HID 通道做一次有界只读查询；GUI watcher 与 CLI 共用同一套协议函数。
+        if query
+            && battery.is_none()
+            && access == "R/W"
+            && let Some(proto) = headset_protocol_for_collection(
+                attr.VendorID,
+                attr.ProductID,
+                path,
+                caps.UsagePage,
+                caps.Usage,
+                caps.InputReportByteLength,
+                caps.OutputReportByteLength,
+            )
+        {
+            match query_headset_battery(
+                handle,
+                proto,
+                caps.InputReportByteLength,
+                caps.OutputReportByteLength,
+            ) {
+                HeadsetQuery::Battery(pct) => {
+                    battery = Some(pct);
+                    note_live_battery(attr.VendorID, attr.ProductID, pct);
+                    link_up = true;
+                }
+                HeadsetQuery::Offline => {
+                    note_live_offline(attr.VendorID, attr.ProductID);
+                    debug = format!("{proto:?}: offline");
+                }
+                HeadsetQuery::NoReply => {
+                    debug = format!("{proto:?}: no reply");
+                }
+            }
         }
 
         if query && battery.is_none() && access == "R/W" && is_vendor_page(caps.UsagePage) {
@@ -1563,9 +2066,10 @@ pub(crate) fn probe_one(path: &str, query: bool) -> Result<Option<HidDevice>, St
             } else if is_sonix_vid(attr.VendorID)
                 && attr.ProductID == 0xFEFE
                 && (in_len == 33 || out_len == 33)
-                && query_via_alive(handle, in_len, out_len) {
-                    link_up |= sonix_rf_alive(attr.VendorID, attr.ProductID, true);
-                }
+                && query_via_alive(handle, in_len, out_len)
+            {
+                link_up |= sonix_rf_alive(attr.VendorID, attr.ProductID, true);
+            }
         }
 
         let _ = HidD_FreePreparsedData(pp);
@@ -1595,10 +2099,7 @@ pub(crate) unsafe fn open_hid(path: &str) -> Option<(HANDLE, &'static str)> {
     let wpath = wide_path(path);
     let share = FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
     let flags = FILE_FLAG_OVERLAPPED;
-    let modes: [(u32, &str); 2] = [
-        ((GENERIC_READ.0 | GENERIC_WRITE.0), "R/W"),
-        (0u32, "ZERO"),
-    ];
+    let modes: [(u32, &str); 2] = [((GENERIC_READ.0 | GENERIC_WRITE.0), "R/W"), (0u32, "ZERO")];
     for (access, tag) in modes {
         if let Ok(h) = CreateFileW(
             PCWSTR(wpath.as_ptr()),
@@ -1880,9 +2381,13 @@ pub(crate) unsafe fn overlapped_write(handle: HANDLE, data: &[u8]) -> Result<(),
         return Err("write timeout".into());
     }
     let mut n = 0u32;
-    let _ = GetOverlappedResult(handle, &ov, &mut n, false);
+    let res = GetOverlappedResult(handle, &ov, &mut n, false);
     let _ = CloseHandle(event);
-    Ok(())
+    if res.is_ok() && n as usize == data.len() {
+        Ok(())
+    } else {
+        Err("write failed".into())
+    }
 }
 
 pub(crate) unsafe fn overlapped_read(
@@ -2176,17 +2681,44 @@ mod tests {
 
     #[test]
     fn display_name_appends_kind() {
-        assert_eq!(display_name("2.4G Receiver", "Mouse"), "2.4G Receiver 鼠标");
-        assert_eq!(display_name("", "Keyboard"), "2.4G 键盘");
-        assert_eq!(display_name("HID Keyboard", "Keyboard"), "HID Keyboard");
-        assert_eq!(
-            display_name("ATK Mouse 8K Dongle", "Keyboard"),
-            "ATK Mouse 8K Dongle 键盘"
-        );
-        assert_eq!(
-            display_name("ATK Mouse 8K Dongle", "Mouse"),
-            "ATK Mouse 8K Dongle"
-        );
+        crate::i18n::with_lang(true, || {
+            assert_eq!(display_name("2.4G Receiver", "Mouse"), "2.4G Receiver 鼠标");
+            assert_eq!(display_name("", "Keyboard"), "2.4G 键盘");
+            assert_eq!(display_name("HID Keyboard", "Keyboard"), "HID Keyboard");
+            assert_eq!(
+                display_name("ATK Mouse 8K Dongle", "Keyboard"),
+                "ATK Mouse 8K Dongle 键盘"
+            );
+            assert_eq!(
+                display_name("ATK Mouse 8K Dongle", "Mouse"),
+                "ATK Mouse 8K Dongle"
+            );
+            assert_eq!(display_name("", "Headset"), "2.4G 耳机");
+            assert_eq!(display_name("", "Unknown"), "2.4G 设备");
+        });
+        crate::i18n::with_lang(false, || {
+            assert_eq!(
+                display_name("2.4G Receiver", "Mouse"),
+                "2.4G Receiver mouse"
+            );
+            assert_eq!(display_name("", "Keyboard"), "2.4G keyboard");
+            assert_eq!(display_name("HID Keyboard", "Keyboard"), "HID Keyboard");
+            assert_eq!(
+                display_name("ATK Mouse 8K Dongle", "Keyboard"),
+                "ATK Mouse 8K Dongle keyboard"
+            );
+            assert_eq!(
+                display_name("ATK Mouse 8K Dongle", "Mouse"),
+                "ATK Mouse 8K Dongle"
+            );
+            assert_eq!(display_name("", "Headset"), "2.4G headset");
+            assert_eq!(display_name("", "Unknown"), "2.4G device");
+            // 真实厂商产品名不随界面语言翻译。
+            assert_eq!(
+                display_name_for(0x0C45, 0xFEFE, "2.4G Dongle", "Keyboard"),
+                "前行者 X87 2.4G"
+            );
+        });
     }
 
     #[test]
@@ -2321,6 +2853,7 @@ mod tests {
 
     #[test]
     fn key_activity_marks_24g_connected_without_battery() {
+        let _guard = global_state_guard();
         LIVE_LINKS.lock().unwrap().clear();
         assert!(note_x87_key_activity());
         assert!(sonix_rf_alive(0x0C45, 0xFEFE, false));
@@ -2359,6 +2892,7 @@ mod tests {
 
     #[test]
     fn overlay_live_applies_rf_battery_and_link() {
+        let _guard = global_state_guard();
         LIVE_LINKS.lock().unwrap().clear();
         {
             let mut map = LIVE_LINKS.lock().unwrap();
@@ -2538,6 +3072,7 @@ mod tests {
 
     #[test]
     fn sonix_rf_alive_remembers_last_packet() {
+        let _guard = global_state_guard();
         LIVE_LINKS.lock().unwrap().clear();
         assert!(!sonix_rf_alive(0x0C45, 0xABCD, false));
         assert!(sonix_rf_alive(0x0C45, 0xABCD, true));
@@ -2586,6 +3121,7 @@ mod tests {
 
     #[test]
     fn unplug_wired_x87_marks_dongle_connected() {
+        let _guard = global_state_guard();
         HAD_X87_WIRED.store(false, Ordering::SeqCst);
         LIVE_LINKS.lock().unwrap().clear();
         let mut wired = vec![Device {
@@ -2629,6 +3165,7 @@ mod tests {
 
     #[test]
     fn stale_cache_does_not_mark_dongle_connected() {
+        let _guard = global_state_guard();
         BATTERY_CACHE
             .lock()
             .unwrap()
@@ -2651,6 +3188,7 @@ mod tests {
 
     #[test]
     fn cache_does_not_clear_wired_connection() {
+        let _guard = global_state_guard();
         BATTERY_CACHE
             .lock()
             .unwrap()
@@ -2668,5 +3206,687 @@ mod tests {
         assert!(devs[0].connected);
         assert_eq!(devs[0].battery, Some(17));
         assert_eq!(devs[0].status, "ok");
+    }
+
+    fn path_with_iface(vid: u16, pid: u16, mi: u8) -> String {
+        format!(r"\\?\hid#vid_{vid:04x}&pid_{pid:04x}&mi_{mi:02x}#7&0&0000")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn headset_hid(
+        vid: u16,
+        pid: u16,
+        path: &str,
+        usage_page: u16,
+        usage: u16,
+        input_len: u16,
+        output_len: u16,
+        product: &str,
+        battery: Option<u8>,
+        link_up: bool,
+    ) -> HidDevice {
+        HidDevice {
+            path: path.to_string(),
+            vid,
+            pid,
+            usage_page,
+            usage,
+            input_len,
+            output_len,
+            feature_len: 0,
+            product: product.into(),
+            manufacturer: String::new(),
+            access: "R/W",
+            battery,
+            feature_hex: String::new(),
+            debug: String::new(),
+            link_up,
+        }
+    }
+
+    #[test]
+    fn steelseries_arctis7_protocol_frames() {
+        let conn_cmd = build_steelseries_request(0x14, 31);
+        assert_eq!(conn_cmd.len(), 31);
+        assert_eq!(&conn_cmd[..2], &[0x06, 0x14]);
+        assert!(conn_cmd[2..].iter().all(|&b| b == 0));
+        let batt_cmd = build_steelseries_request(0x18, 2);
+        assert_eq!(batt_cmd, vec![0x06, 0x18]);
+
+        let mut conn = vec![0u8; 31];
+        conn[0] = 0x06;
+        conn[1] = 0x14;
+        conn[2] = 0x03;
+        assert_eq!(parse_steelseries_connection(&conn), Some(true));
+        conn[2] = 0x02;
+        assert_eq!(parse_steelseries_connection(&conn), Some(false));
+        // 短包 / 错 report id / 错子命令均不得误判
+        assert_eq!(parse_steelseries_connection(&[0x06, 0x14]), None);
+        assert_eq!(parse_steelseries_connection(&[0x07, 0x14, 0x03]), None);
+        assert_eq!(parse_steelseries_connection(&[0x06, 0x18, 0x03]), None);
+
+        // 内核补丁里的真实电池应答：06 18 4b 00 c8 ...（75%）
+        let mut batt = vec![0u8; 31];
+        batt[0] = 0x06;
+        batt[1] = 0x18;
+        batt[2] = 0x4B;
+        batt[3] = 0x00;
+        batt[4] = 0xC8;
+        assert_eq!(parse_steelseries_battery(&batt), Some(75));
+        // Arctis 7 偶尔高报，内核驱动钳到 100。
+        batt[2] = 0xFF;
+        assert_eq!(parse_steelseries_battery(&batt), Some(100));
+        assert_eq!(parse_steelseries_battery(&[0x06, 0x18]), None);
+        batt[1] = 0x14;
+        assert_eq!(parse_steelseries_battery(&batt), None);
+        batt[1] = 0x18;
+        batt[0] = 0x00;
+        assert_eq!(parse_steelseries_battery(&batt), None);
+    }
+
+    #[test]
+    fn corsair_void_protocol_frames() {
+        assert_eq!(build_corsair_void_request(2), vec![0xC9, 0x64]);
+        let padded = build_corsair_void_request(64);
+        assert_eq!(padded.len(), 64);
+        assert_eq!(&padded[..2], &[0xC9, 0x64]);
+        assert!(padded[2..].iter().all(|&b| b == 0));
+
+        // 实测样例：64 00 16 b1 01 => 22%
+        assert_eq!(
+            parse_corsair_void_status(&[0x64, 0x00, 0x16, 0xB1, 0x01]),
+            Some(HeadsetLink::Battery(22))
+        );
+        // bit7 是麦克风抬起标志，需屏蔽。
+        assert_eq!(
+            parse_corsair_void_status(&[0x64, 0x00, 0x96, 0xB1, 0x01]),
+            Some(HeadsetLink::Battery(22))
+        );
+        for (status, raw, expected) in [
+            (2u8, 0x10u8, 16u8),
+            (3, 0x05, 5),
+            (4, 0x64, 100),
+            (5, 0x64, 100),
+        ] {
+            assert_eq!(
+                parse_corsair_void_status(&[0x64, 0x00, raw, 0xB1, status]),
+                Some(HeadsetLink::Battery(expected))
+            );
+        }
+        // 明确离线：status=0、连接状态 51（搜索中）、16（有线）
+        assert_eq!(
+            parse_corsair_void_status(&[0x64, 0x00, 0x16, 0xB1, 0]),
+            Some(HeadsetLink::Offline)
+        );
+        assert_eq!(
+            parse_corsair_void_status(&[0x64, 0x00, 0x16, 51, 1]),
+            Some(HeadsetLink::Offline)
+        );
+        assert_eq!(
+            parse_corsair_void_status(&[0x64, 0x00, 0x16, 16, 1]),
+            Some(HeadsetLink::Offline)
+        );
+        // 短包 / 错 report id / 未知状态 / 电量越界
+        assert_eq!(parse_corsair_void_status(&[0x64, 0x00, 0x16, 0xB1]), None);
+        assert_eq!(
+            parse_corsair_void_status(&[0x65, 0x00, 0x16, 0xB1, 1]),
+            None
+        );
+        assert_eq!(
+            parse_corsair_void_status(&[0x64, 0x00, 0x16, 0xB1, 9]),
+            None
+        );
+        assert_eq!(
+            parse_corsair_void_status(&[0x64, 0x00, 0x65, 0xB1, 1]),
+            None
+        );
+        assert_eq!(
+            parse_corsair_void_status(&[0x64, 0x00, 0x7F, 0xB1, 1]),
+            None
+        );
+    }
+
+    #[test]
+    fn hyperx_cloud3s_protocol_frames() {
+        let req = build_hyperx_cloud3s_request(HYPERX_OP_BATTERY, 64);
+        assert_eq!(req.len(), 64);
+        assert_eq!(&req[..6], &[0x0C, 0x02, 0x03, 0x01, 0x00, 0x06]);
+        assert!(req[6..].iter().all(|&b| b == 0));
+        let link_req = build_hyperx_cloud3s_request(HYPERX_OP_LINK, 64);
+        assert_eq!(&link_req[..6], &[0x0C, 0x02, 0x03, 0x01, 0x00, 0x02]);
+
+        let mut resp = vec![0u8; 64];
+        resp[0] = 0x0C;
+        resp[1] = 0x02;
+        resp[2] = 0x03;
+        resp[3] = 0x01;
+        resp[5] = HYPERX_OP_BATTERY;
+        resp[6] = 89;
+        assert_eq!(
+            parse_hyperx_cloud3s_battery(&resp),
+            Some(HeadsetLink::Battery(89))
+        );
+        resp[6] = 0;
+        assert_eq!(
+            parse_hyperx_cloud3s_battery(&resp),
+            Some(HeadsetLink::Battery(0))
+        );
+        resp[6] = 0xFF;
+        assert_eq!(
+            parse_hyperx_cloud3s_battery(&resp),
+            Some(HeadsetLink::Offline)
+        );
+        resp[6] = 101;
+        assert_eq!(parse_hyperx_cloud3s_battery(&resp), None);
+
+        let mut bad = resp.clone();
+        bad[6] = 80;
+        bad[0] = 0x0D;
+        assert_eq!(parse_hyperx_cloud3s_battery(&bad), None);
+        bad[0] = 0x0C;
+        bad[3] = 0x00; // write access
+        assert_eq!(parse_hyperx_cloud3s_battery(&bad), None);
+        bad[3] = 0x01;
+        bad[5] = HYPERX_OP_LINK;
+        assert_eq!(parse_hyperx_cloud3s_battery(&bad), None); // opcode mismatch
+        assert_eq!(parse_hyperx_cloud3s_battery(&bad[..6]), None); // 短包
+        bad[5] = HYPERX_OP_BATTERY;
+        bad[1] = 0x99; // 非头部校验字节；只校验 report id / read 标志 / opcode
+        assert_eq!(
+            parse_hyperx_cloud3s_battery(&bad),
+            Some(HeadsetLink::Battery(80))
+        );
+        bad[1] = 0x02;
+
+        let mut link = vec![0u8; 64];
+        link[0] = 0x0C;
+        link[1] = 0x02;
+        link[2] = 0x03;
+        link[3] = 0x01;
+        link[5] = HYPERX_OP_LINK;
+        link[6] = 0x02;
+        assert_eq!(parse_hyperx_cloud3s_link(&link), Some(true));
+        link[6] = 0x00;
+        assert_eq!(parse_hyperx_cloud3s_link(&link), Some(false));
+        link[6] = 0x07;
+        assert_eq!(parse_hyperx_cloud3s_link(&link), None);
+        link[5] = HYPERX_OP_BATTERY;
+        assert_eq!(parse_hyperx_cloud3s_link(&link), None);
+        assert_eq!(parse_hyperx_cloud3s_link(&link[..6]), None);
+    }
+
+    #[test]
+    fn headset_collection_matching_is_strict() {
+        let ss_path = path_with_iface(0x1038, 0x12AD, 5);
+        assert_eq!(hid_path_interface(&ss_path), Some(5));
+        assert_eq!(hid_path_interface(r"\\?\hid#vid_1038&pid_12ad"), None);
+
+        assert_eq!(
+            headset_protocol_for_collection(0x1038, 0x12AD, &ss_path, 0xFF43, 0x0202, 31, 31),
+            Some(HeadsetProtocol::SteelSeriesArctis7)
+        );
+        assert_eq!(
+            headset_protocol_for_collection(0x1038, 0x12AD, &ss_path, 0xFF43, 0x0202, 2, 31),
+            None
+        );
+        assert_eq!(
+            headset_protocol_for_collection(
+                0x1038,
+                0x12AD,
+                &path_with_iface(0x1038, 0x12AD, 3),
+                0xFF43,
+                0x0202,
+                31,
+                31
+            ),
+            None
+        );
+        assert_eq!(
+            headset_protocol_for_collection(0x1038, 0x12AD, &ss_path, 0xFF00, 0x0202, 31, 31),
+            None
+        );
+        assert_eq!(
+            headset_protocol_for_collection(0x1038, 0x12AD, &ss_path, 0xFF43, 0x0203, 31, 31),
+            None
+        );
+        assert_eq!(
+            headset_protocol_for_collection(
+                0x1038,
+                0x12AD,
+                r"\\?\hid#vid_1038&pid_12ad",
+                0xFF43,
+                0x0202,
+                31,
+                31
+            ),
+            None
+        );
+        // Arctis 7 2017 (0x1260) 的连接/集合行为未核实，不启用。
+        assert_eq!(headset_protocol_by_ids(0x1038, 0x1260), None);
+
+        let cs_path = path_with_iface(0x1B1C, 0x0A55, 3);
+        assert_eq!(
+            headset_protocol_for_collection(0x1B1C, 0x0A55, &cs_path, 0xFFC5, 0x0001, 5, 2),
+            Some(HeadsetProtocol::CorsairVoid)
+        );
+        for pid in [
+            0x0A0C, 0x0A2B, 0x1B23, 0x1B25, 0x1B27, 0x0A14, 0x0A16, 0x0A1A, 0x0A51, 0x0A55, 0x0A75,
+        ] {
+            assert_eq!(
+                headset_protocol_by_ids(0x1B1C, pid),
+                Some(HeadsetProtocol::CorsairVoid)
+            );
+        }
+        assert_eq!(headset_protocol_by_ids(0x1B1C, 0x0A54), None);
+        assert_eq!(headset_protocol_by_ids(0x1B1C, 0x0A38), None);
+        assert_eq!(
+            headset_protocol_for_collection(0x1B1C, 0x0A55, &cs_path, 0xFF00, 0x0001, 5, 2),
+            None
+        );
+        assert_eq!(
+            headset_protocol_for_collection(0x1B1C, 0x0A55, &cs_path, 0xFFC5, 0x0001, 4, 2),
+            None
+        );
+        assert_eq!(
+            headset_protocol_for_collection(0x1B1C, 0x0A55, &cs_path, 0xFFC5, 0x0001, 5, 1),
+            None
+        );
+        assert_eq!(
+            headset_protocol_for_collection(
+                0x1B1C,
+                0x0A55,
+                &path_with_iface(0x1B1C, 0x0A55, 4),
+                0xFFC5,
+                0x0001,
+                5,
+                2
+            ),
+            None
+        );
+
+        let hx_path = path_with_iface(0x03F0, 0x02CC, 3);
+        assert_eq!(
+            headset_protocol_for_collection(0x03F0, 0x02CC, &hx_path, 0x01C0, 0x0001, 64, 64),
+            Some(HeadsetProtocol::HyperXCloud3S)
+        );
+        assert_eq!(
+            headset_protocol_for_collection(0x03F0, 0x02CC, &hx_path, 0xFF00, 0x0001, 64, 64),
+            None
+        );
+        assert_eq!(
+            headset_protocol_for_collection(0x03F0, 0x02CC, &hx_path, 0x01C0, 0x0001, 64, 63),
+            None
+        );
+        assert_eq!(
+            headset_protocol_for_collection(0x03F0, 0x02CC, &hx_path, 0x01C0, 0x0001, 6, 64),
+            None
+        );
+        assert_eq!(
+            headset_protocol_for_collection(
+                0x03F0,
+                0x02CC,
+                &path_with_iface(0x03F0, 0x02CC, 0),
+                0x01C0,
+                0x0001,
+                64,
+                64
+            ),
+            None
+        );
+        assert_eq!(headset_protocol_by_ids(0x03F0, 0x06BE), None);
+    }
+
+    #[test]
+    fn headset_include_bypasses_only_audio_noise_and_kinds_are_headset() {
+        let ss_members = [(0x000C, 0x0001), (0xFF43, 0x0202)];
+        assert!(include_receiver(
+            0x1038,
+            0x12AD,
+            "SteelSeries Arctis 7 Wireless Audio",
+            &path_with_iface(0x1038, 0x12AD, 5),
+            &ss_members
+        ));
+        // 允许 audio 噪声例外不能放过 virtual 等其他噪声。
+        assert!(!include_receiver(
+            0x1038,
+            0x12AD,
+            "Virtual Audio Device",
+            &path_with_iface(0x1038, 0x12AD, 5),
+            &ss_members
+        ));
+
+        let cs_members = [(0x000C, 0x0001), (0xFFC5, 0x0001), (0xFF00, 0x0001)];
+        assert!(include_receiver(
+            0x1B1C,
+            0x0A55,
+            "Corsair Audio Device",
+            &path_with_iface(0x1B1C, 0x0A55, 3),
+            &cs_members
+        ));
+        assert!(!include_receiver(
+            0x1B1C,
+            0x0A54,
+            "Corsair VOID ELITE Wireless Gaming Headset",
+            &path_with_iface(0x1B1C, 0x0A54, 3),
+            &cs_members
+        ));
+
+        let hx_members = [(0x000C, 0x0001), (0x01C0, 0x0001)];
+        assert!(include_receiver(
+            0x03F0,
+            0x02CC,
+            "HyperX Audio Device",
+            &path_with_iface(0x03F0, 0x02CC, 3),
+            &hx_members
+        ));
+        assert!(!include_receiver(
+            0x03F0,
+            0x02CD,
+            "HyperX Cloud III S Wireless",
+            &path_with_iface(0x03F0, 0x02CD, 3),
+            &hx_members
+        ));
+        assert!(!include_receiver(
+            0x1234,
+            0x0001,
+            "USB Audio Device",
+            &path_with_iface(0x1234, 0x0001, 3),
+            &hx_members
+        ));
+
+        assert_eq!(
+            emit_kinds_for(
+                0x1038,
+                0x12AD,
+                &[(0x0001, 0x0002), (0x0001, 0x0006), (0xFF43, 0x0202)]
+            ),
+            vec!["Headset"]
+        );
+        assert_eq!(emit_kinds_for(0x1B1C, 0x0A55, &cs_members), vec!["Headset"]);
+        assert_eq!(emit_kinds_for(0x03F0, 0x02CC, &hx_members), vec!["Headset"]);
+        // 原有通用接收器行为不变。
+        let both = [(0x0001, 0x0002), (0x0001, 0x0006), (0xFF02, 0x0002)];
+        assert_eq!(
+            emit_kinds_for(0x1234, 0x0001, &both),
+            vec!["Mouse", "Keyboard"]
+        );
+    }
+
+    #[test]
+    fn headset_collections_emit_headset_rows_with_stable_addresses() {
+        let ss_path = path_with_iface(0x1038, 0x12AD, 5);
+        let cs_path = path_with_iface(0x1B1C, 0x0A55, 3);
+        let hx_path = path_with_iface(0x03F0, 0x02CC, 3);
+        let raw = [
+            headset_hid(
+                0x1038,
+                0x12AD,
+                &ss_path,
+                0x000C,
+                0x0001,
+                0,
+                0,
+                "SteelSeries Arctis 7",
+                None,
+                false,
+            ),
+            headset_hid(
+                0x1038,
+                0x12AD,
+                &ss_path,
+                0xFF43,
+                0x0202,
+                31,
+                31,
+                "SteelSeries Arctis 7",
+                Some(75),
+                true,
+            ),
+            headset_hid(
+                0x1B1C,
+                0x0A55,
+                &cs_path,
+                0x000C,
+                0x0001,
+                0,
+                0,
+                "Corsair VOID ELITE Wireless Gaming Dongle",
+                None,
+                false,
+            ),
+            headset_hid(
+                0x1B1C,
+                0x0A55,
+                &cs_path,
+                0xFFC5,
+                0x0001,
+                5,
+                2,
+                "Corsair VOID ELITE Wireless Gaming Dongle",
+                Some(22),
+                true,
+            ),
+            headset_hid(
+                0x1B1C,
+                0x0A55,
+                &cs_path,
+                0xFF00,
+                0x0001,
+                5,
+                64,
+                "Corsair VOID ELITE Wireless Gaming Dongle",
+                None,
+                false,
+            ),
+            headset_hid(
+                0x03F0,
+                0x02CC,
+                &hx_path,
+                0x000C,
+                0x0001,
+                0,
+                0,
+                "HyperX Cloud III S Wireless",
+                None,
+                false,
+            ),
+            headset_hid(
+                0x03F0,
+                0x02CC,
+                &hx_path,
+                0x01C0,
+                0x0001,
+                64,
+                64,
+                "HyperX Cloud III S Wireless",
+                Some(89),
+                true,
+            ),
+        ];
+        let devs = collections_to_devices(&raw);
+        assert_eq!(devs.len(), 3);
+
+        let ss = devs
+            .iter()
+            .find(|d| d.address == "hid:1038:12AD:Headset")
+            .unwrap();
+        assert_eq!(ss.name, "SteelSeries Arctis 7 (2019)");
+        assert_eq!(ss.kind, "Headset");
+        assert!(ss.connected);
+        assert_eq!(ss.battery, Some(75));
+        assert_eq!(ss.status, "ok");
+
+        let cs = devs
+            .iter()
+            .find(|d| d.address == "hid:1B1C:0A55:Headset")
+            .unwrap();
+        assert_eq!(cs.name, "Corsair Void Elite Wireless");
+        assert_eq!(cs.kind, "Headset");
+        assert!(cs.connected);
+        assert_eq!(cs.battery, Some(22));
+
+        let hx = devs
+            .iter()
+            .find(|d| d.address == "hid:03F0:02CC:Headset")
+            .unwrap();
+        assert_eq!(hx.name, "HyperX Cloud III S Wireless");
+        assert_eq!(hx.kind, "Headset");
+        assert!(hx.connected);
+        assert_eq!(hx.battery, Some(89));
+
+        // 通用后缀英文化时，真实厂商产品名保持不变。
+        crate::i18n::with_lang(false, || {
+            let en = collections_to_devices(&raw);
+            assert_eq!(
+                en.iter()
+                    .find(|d| d.address == "hid:1038:12AD:Headset")
+                    .unwrap()
+                    .name,
+                "SteelSeries Arctis 7 (2019)"
+            );
+            assert_eq!(
+                en.iter()
+                    .find(|d| d.address == "hid:1B1C:0A55:Headset")
+                    .unwrap()
+                    .name,
+                "Corsair Void Elite Wireless"
+            );
+        });
+    }
+
+    #[test]
+    fn headset_live_link_clears_on_offline_and_expires() {
+        let _guard = global_state_guard();
+        let ss_path = path_with_iface(0x1038, 0x12AD, 5);
+        note_live_offline(0x1038, 0x12AD);
+        note_live_battery(0x1038, 0x12AD, 75);
+        let mut raw = [headset_hid(
+            0x1038,
+            0x12AD,
+            &ss_path,
+            0xFF43,
+            0x0202,
+            31,
+            31,
+            "SteelSeries Arctis 7",
+            None,
+            false,
+        )];
+        overlay_live(&mut raw);
+        assert!(raw[0].link_up);
+        assert_eq!(raw[0].battery, Some(75));
+        let devs = collections_to_devices(&raw);
+        assert!(devs[0].connected);
+        assert_eq!(devs[0].battery, Some(75));
+
+        note_live_offline(0x1038, 0x12AD);
+        assert!(
+            !BATTERY_CACHE
+                .lock()
+                .unwrap()
+                .contains_key(&(0x1038, 0x12AD))
+        );
+        let mut raw_off = [headset_hid(
+            0x1038,
+            0x12AD,
+            &ss_path,
+            0xFF43,
+            0x0202,
+            31,
+            31,
+            "SteelSeries Arctis 7",
+            None,
+            false,
+        )];
+        overlay_live(&mut raw_off);
+        assert!(!raw_off[0].link_up);
+        assert_eq!(raw_off[0].battery, None);
+        let mut devs_off = collections_to_devices(&raw_off);
+        assert!(!devs_off[0].connected);
+        assert_eq!(devs_off[0].battery, None);
+        assert_eq!(devs_off[0].status, "offline");
+        // 旧缓存不得复活离线设备。
+        BATTERY_CACHE
+            .lock()
+            .unwrap()
+            .insert((0x1038, 0x12AD), (75, Instant::now()));
+        apply_battery_cache(&mut devs_off);
+        assert!(!devs_off[0].connected);
+        assert_eq!(devs_off[0].battery, None);
+        BATTERY_CACHE.lock().unwrap().remove(&(0x1038, 0x12AD));
+
+        // 耳机链路 TTL 30s：31s 前留下的电量不再 overlay。
+        if let Some(old) = Instant::now().checked_sub(Duration::from_secs(31)) {
+            note_live_offline(0x1B1C, 0x0A55);
+            LIVE_LINKS
+                .lock()
+                .unwrap()
+                .entry((0x1B1C, 0x0A55))
+                .or_default()
+                .on_battery(50, old);
+            let cs_path = path_with_iface(0x1B1C, 0x0A55, 3);
+            let mut raw_old = [headset_hid(
+                0x1B1C, 0x0A55, &cs_path, 0xFFC5, 0x0001, 5, 2, "Corsair", None, false,
+            )];
+            overlay_live(&mut raw_old);
+            assert!(!raw_old[0].link_up);
+            assert_eq!(raw_old[0].battery, None);
+            note_live_offline(0x1B1C, 0x0A55);
+        }
+    }
+
+    #[test]
+    fn stopped_headset_child_cannot_write_back_live_battery() {
+        let _guard = global_state_guard();
+        note_live_offline(0x1038, 0x12AD);
+        let stopped = AtomicBool::new(true);
+        assert!(!note_live_battery_checked(0x1038, 0x12AD, 75, &stopped));
+        assert!(
+            LIVE_LINKS
+                .lock()
+                .unwrap()
+                .get(&(0x1038, 0x12AD))
+                .is_none_or(|link| link.battery.is_none())
+        );
+        assert!(
+            !BATTERY_CACHE
+                .lock()
+                .unwrap()
+                .contains_key(&(0x1038, 0x12AD))
+        );
+
+        let running = AtomicBool::new(false);
+        assert!(note_live_battery_checked(0x1038, 0x12AD, 75, &running));
+        assert_eq!(
+            LIVE_LINKS
+                .lock()
+                .unwrap()
+                .get(&(0x1038, 0x12AD))
+                .and_then(|link| link.battery),
+            Some(75)
+        );
+        assert!(
+            BATTERY_CACHE
+                .lock()
+                .unwrap()
+                .contains_key(&(0x1038, 0x12AD))
+        );
+        // 已停掉的老 child 也不能清掉新监听写入的链路。
+        assert!(!note_live_offline_checked(0x1038, 0x12AD, &stopped));
+        assert_eq!(
+            LIVE_LINKS
+                .lock()
+                .unwrap()
+                .get(&(0x1038, 0x12AD))
+                .and_then(|link| link.battery),
+            Some(75)
+        );
+        assert!(note_live_offline_checked(0x1038, 0x12AD, &running));
+        assert!(
+            !BATTERY_CACHE
+                .lock()
+                .unwrap()
+                .contains_key(&(0x1038, 0x12AD))
+        );
     }
 }

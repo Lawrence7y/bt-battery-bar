@@ -2,10 +2,10 @@
 
 use std::mem::{size_of, zeroed};
 
-use windows::Win32::Foundation::{BOOL, HANDLE, HWND};
+use windows::Win32::Foundation::{BOOL, HANDLE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, GetDC, HGDIOBJ, ReleaseDC,
+    DeleteObject, HDC, HGDIOBJ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 
@@ -14,8 +14,6 @@ const S: usize = 32;
 /// Build a tray icon for a battery level. `None` → greyed / unknown.
 pub fn make_icon(battery: Option<u8>) -> windows::core::Result<HICON> {
     unsafe {
-        let dc = GetDC(HWND::default());
-
         let mut bmi: BITMAPINFO = zeroed();
         bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = S as i32;
@@ -25,7 +23,15 @@ pub fn make_icon(battery: Option<u8>) -> windows::core::Result<HICON> {
         bmi.bmiHeader.biCompression = BI_RGB.0;
 
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0)?;
+        // DIB_RGB_COLORS uses literal RGB values and needs no screen DC.
+        let hbmp = CreateDIBSection(
+            HDC::default(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            HANDLE::default(),
+            0,
+        )?;
 
         let px = bits.cast::<u32>();
         let (fill_color, fill_h, show_level) = match battery {
@@ -80,6 +86,11 @@ pub fn make_icon(battery: Option<u8>) -> windows::core::Result<HICON> {
 
         let hbm_mask = CreateBitmap(S as i32, S as i32, 1, 1, None);
 
+        if hbm_mask.is_invalid() {
+            let error = windows::core::Error::from_win32();
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            return Err(error);
+        }
         let info = ICONINFO {
             fIcon: BOOL(1),
             xHotspot: 0,
@@ -87,12 +98,11 @@ pub fn make_icon(battery: Option<u8>) -> windows::core::Result<HICON> {
             hbmMask: hbm_mask,
             hbmColor: hbmp,
         };
-        let icon = CreateIconIndirect(&info)?;
-
+        // CreateIconIndirect copies both bitmaps. Free them even on failure.
+        let icon = CreateIconIndirect(&info);
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
         let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
-        let _ = ReleaseDC(HWND::default(), dc);
-        Ok(icon)
+        icon
     }
 }
 
@@ -114,4 +124,15 @@ fn in_round_rect(x: i32, y: i32, x0: i32, y0: i32, x1: i32, y1: i32, r: i32) -> 
     let dx = (x - cx) as i64;
     let dy = (y - cy) as i64;
     dx * dx + dy * dy <= (r * r) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tray_icons_can_be_created_and_destroyed_without_a_window() {
+        for level in [None, Some(0), Some(20), Some(64), Some(100)] {
+            let icon = super::make_icon(level).unwrap();
+            unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon).unwrap() };
+        }
+    }
 }

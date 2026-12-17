@@ -14,9 +14,12 @@ BtBatteryBar is a lightweight Windows utility that embeds a mini battery bar dir
 - **Truly embedded in the taskbar** — sits next to the clock as a native part of the taskbar (not a floating overlay), automatically follows taskbar position/size/DPI, and survives Explorer restarts.
 - **Broad device support** — reads the standard Bluetooth GATT Battery Service (0x180F), Logitech HID++ (Unifying/Lightspeed/receivers/wired), plus common 2.4G dongle protocols (Compx/ATK/Sonix & more) via plain system APIs. No extra drivers needed.
 - **Fast & event-driven** — connect/disconnect detected within ~1–2 seconds via system events; devices that support push notifications update instantly through GATT Notify.
-- **Feather-light** — single ~0.5 MB native executable, no Electron, no WebView; idles around 10–12 MB of RAM.
-- **Color-coded at a glance** — green ≥50%, orange 20–49%, red <20%, with tray bubble alerts when a device drops to 20%.
-- **Overflow panel** — too many devices? A "+n" pill opens the full list so nothing is ever cut off.
+- **Feather-light** — single ~0.6 MB native executable, no Electron, no WebView; around 9 MB private memory (~30 MB working set).
+- **Color-coded at a glance** — neutral when healthy, brick-red at or below your low-battery threshold, grey when offline, with tray bubble alerts.
+- **Three compact styles** — name + battery (default), battery glyph, or device-icon outlines (mouse / keyboard / headset / gamepad), switchable from the menu.
+- **Device details panel** — click the "+n" pill or "Device details…" for a Fluent card with every device, per-device battery bar, offline history, pinning and manual reordering.
+- **Per-device custom names & thresholds** — give any device a short alias; set a separate low-battery threshold (or mute) per device.
+- **Automatic Chinese / English UI** — follows the current Windows display language.
 - **Full-screen friendly** — when embedded it never covers your games or videos; even in fallback floating mode it auto-hides during full-screen apps.
 
 Perfect for anyone who has ever had a wireless mouse die mid-meeting. Pair your devices in Windows Bluetooth settings, run BtBatteryBar, and never guess a battery level again.
@@ -25,12 +28,16 @@ Perfect for anyone who has ever had a wireless mouse die mid-meeting. Pair your 
 
 ## What's new in this version（此版本的新增功能）
 
-Initial release on Microsoft Store.
+Version 0.1.4
 
-- Taskbar-embedded battery bar for Bluetooth & 2.4G devices
-- Tray icon and menu: polling interval, autostart, low-battery alerts
-- Logitech HID++, ATK/Compx/Sonix 2.4G protocol support
-- Explorer-restart self-healing and DPI awareness
+- **Three strip styles** — name + battery, battery glyph, and device-icon outlines (mouse / keyboard / headset / gamepad / pen / trackpad), saved as `strip_style` in `settings.json`
+- **Device details panel** — Fluent card listing every device with battery bar, status line and last-seen offline history; scrollable, Esc / focus-loss closes it
+- **Pin and manual reordering** — pin devices to the front, move up / down within a group; persisted in `settings.json`
+- **Offline battery history** — remembers each device's last valid online reading and shows "last 65% · 5 min ago" in the panel and hover tooltips
+- **Per-device low-battery thresholds** — follow global, 10% / 20% / 30%, or muted per device
+- **Automatic Chinese / English UI** based on the Windows display language
+- **New 2.4G headset receivers** — SteelSeries Arctis 7 (2019), Corsair Void / Void Pro / Void Elite Wireless, HyperX Cloud III S Wireless (read-only queries; see docs/RECEIVERS.md)
+- **Fixes** — right-click on a device cell opens a per-device menu; clicking a row in the details panel hides that device; keyboard access to the tray icon; stale subscriptions and caches are cleared on reconnect; underflow-safe `Instant` arithmetic on fresh boots
 
 ---
 
@@ -40,16 +47,16 @@ Initial release on Microsoft Store.
 2. Truly embedded next to the clock — not a floating overlay
 3. Supports GATT Battery Service, Logitech HID++ and common 2.4G protocols
 4. Event-driven updates: devices appear within seconds of connecting
-5. Color-coded battery pills: green / orange / red at a glance
-6. Low-battery tray notifications (customizable threshold)
-7. Adjustable polling interval: 30 s / 1 min / 5 min
-8. Overflow "+n" panel when many devices are connected
-9. Survives Explorer restarts with automatic re-embedding
-10. Extremely lightweight: ~0.5 MB binary, ~10 MB RAM
-11. Autostart with Windows
-12. Dark & light theme aware
-13. Demo mode to preview the UI (`bt-battery-bar.exe demo`)
-14. Debug CLI: `probe` / `hidprobe` JSON output for enthusiasts
+5. Three styles: name + battery, battery glyph, or device icons
+6. Low-battery tray notifications (global and per-device thresholds)
+7. Adjustable polling interval: 10 s / 30 s / 1 min / 5 min
+8. Device details panel with offline battery history
+9. Pin devices and reorder them manually
+10. Custom short names for any device
+11. Survives Explorer restarts with automatic re-embedding
+12. Automatic Chinese / English UI following Windows
+13. Extremely lightweight: ~0.6 MB binary, ~9 MB private memory
+14. Autostart with Windows, dark & light taskbar aware, demo mode, debug CLI
 
 ---
 
@@ -83,14 +90,26 @@ BtBatteryBar 是一款轻量级 Windows 工具，它在任务栏内部嵌入一�
 - **真正嵌入任务栏**：紧挨时钟显示，是任务栏的一部分（非悬浮窗），自动跟随任务栏位置/尺寸/DPI，Explorer 重启后自动恢复。
 - **广泛设备支持**：标准蓝牙 GATT 电池服务、罗技 HID++（Unifying/Lightspeed/接收器/有线）、常见 2.4G 接收器协议（Compx/ATK/Sonix 等），纯系统 API，无需驱动。
 - **事件驱动、刷新快**：设备连接/断开约 1–2 秒内显示；支持推送的设备电量即时更新。
-- **极致轻量**：单文件约 0.5 MB 原生程序，无运行时依赖，空闲内存约 10–12 MB。
-- **颜色一目了然**：绿 ≥50%、橙 20–49%、红 <20%；电量 ≤20% 时托盘气泡提醒。
-- **溢出面板**：设备过多时显示 "+n"，点击查看完整列表。
+- **极致轻量**：单文件约 0.6 MB 原生程序，无运行时依赖，私有内存约 9 MB（工作集约 30 MB）。
+- **颜色一目了然**：正常中性色、低电量转砖红、离线降灰；电量 ≤ 阈值（全局 10% / 20% / 30%，可单设备覆盖）时托盘气泡提醒。
+- **三种紧凑形态**：名称 + 电量 / 电池图标 / 设备图标（鼠标、键盘、耳机、手柄等轮廓），菜单里随时切换。
+- **设备详情面板**：点条尾 "+n" 或主菜单「设备详情…」打开 Fluent 卡片，查看设备列表、细电量条与离线历史；支持固定与手动排序。
+- **自定义设备名**：给任意设备起短别名，菜单里立即生效。
+- **自动中英界面**：按 Windows 显示语言自动选择简体中文或英文。
 - **全屏友好**：内嵌模式绝不遮挡游戏/视频；降级浮动模式下检测到全屏自动隐藏。
 
 ## 此版本的新增功能
 
-首次上架 Microsoft Store。
+版本 0.1.4
+
+- **三种显示形态**：名称 + 电量 / 电池图标 / 设备图标（鼠标、键盘、耳机、手柄、数位笔、触控板），存入 `settings.json` 的 `strip_style`
+- **设备详情面板**：列出每台设备的图标、名称、细电量条、百分比与状态行，离线设备显示上次电量；可滚动，Esc 或失焦关闭
+- **固定与手动排序**：固定到前面、上移 / 下移，顺序写入 `settings.json`
+- **离线电量历史**：记住每台设备最近一次有效在线电量，在详情面板与悬停提示里显示"上次 65% · 5 分钟前"
+- **单设备低电量阈值**：跟随全局 / 10% / 20% / 30% / 不提醒
+- **自动中英界面**：按 Windows 当前显示语言自动切换
+- **新增 2.4G 耳机接收器**：SteelSeries Arctis 7 (2019)、Corsair Void / Void Pro / Void Elite Wireless、HyperX Cloud III S Wireless（只读查询，详见 docs/RECEIVERS.md）
+- **修复**：右键条上设备打开单设备菜单；详情面板点击行可隐藏该设备；托盘图标支持键盘操作；重连时清理旧订阅与缓存；新开机环境下 `Instant` 减法不再下溢崩溃
 
 ## 产品功能
 
@@ -98,16 +117,16 @@ BtBatteryBar 是一款轻量级 Windows 工具，它在任务栏内部嵌入一�
 2. 真正内嵌时钟旁，非悬浮覆盖
 3. 支持 GATT 电池服务、罗技 HID++ 与常见 2.4G 协议
 4. 事件驱动：设备连接数秒内出现
-5. 电量胶囊分色：绿/橙/红一目了然
-6. 低电量托盘提醒（阈值可调）
-7. 轮询间隔可调：30 秒 / 1 分钟 / 5 分钟
-8. 多设备时显示 "+n" 溢出面板
-9. Explorer 重启自动恢复嵌入
-10. 极致轻量：约 0.5 MB、约 10 MB 内存、零依赖
-11. 支持开机自启
-12. 自动跟随系统深色/浅色主题
-13. 内置 demo 模式预览界面
-14. 提供 probe/hidprobe 调试命令输出 JSON
+5. 三种形态：名称 + 电量 / 电池图标 / 设备图标
+6. 低电量托盘提醒（全局与单设备阈值）
+7. 轮询间隔可调：10 秒 / 30 秒 / 1 分钟 / 5 分钟
+8. 设备详情面板与离线电量历史
+9. 固定设备与手动排序
+10. 自定义设备短别名
+11. Explorer 重启自动恢复嵌入
+12. 自动中英界面
+13. 极致轻量：约 0.6 MB、私有内存约 9 MB、零依赖
+14. 支持开机自启、深浅任务栏自适应、demo 模式与调试命令
 
 ## 关键字
 

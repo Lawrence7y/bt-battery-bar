@@ -9,7 +9,7 @@
 | PublisherDisplayName | `Lawrence7YY` |
 | Package Family Name | `Lawrence7YY.BtBatteryBar_9nqdfk2wdejvt` |
 | Store ID | `9P6547H7G37P` |
-| 版本 | 0.1.3.0 |
+| 版本 | 0.1.4.0 |
 
 ## 目录结构
 
@@ -19,7 +19,7 @@ msix/
 │   ├── AppxManifest.xml       # 包清单（含商店分配的标识）
 │   ├── bt-battery-bar.exe     # 主程序（从 release/ 复制）
 │   └── Assets/                # MSIX 图标、主题变体、倍率与磁贴资源
-└── BtBatteryBar-0.1.3.0.msix  # 签名后的安装包
+└── BtBatteryBar-0.1.4.0.msix  # 签名后的安装包
 ```
 
 > ⚠️ `*.pfx` 签名证书与 `*.msix` 成品不入库（见 `.gitignore`）。
@@ -44,8 +44,8 @@ pwsh tools\pack-msix.ps1 -Sign -Pfx msix\BtBatteryBar_SelfSigned.pfx -PfxPasswor
 因此 **`msix/layout/*.exe` 不再入库**（`.gitignore` 已忽略），只由脚本从 `target/release` 复制，
 杜绝"包里的二进制落后于源码"。清单版本也由脚本写入，避免手工维护三处版本号（Cargo.toml / 清单 / 安装器）。
 
-> ⚠️ 商店包版本必须**递增**：已发布 0.1.1.0，因此修复版打 0.1.2.0（`Cargo.toml` 已同步为 0.1.2）。
-> 需要复现旧包时用 `-AppxVersion 0.1.1.0`，但不要用它覆盖已上架的版本号。
+> ⚠️ 商店包版本必须**递增**：已发布 0.1.3.0，因此本次打 0.1.4.0（`Cargo.toml` 已同步为 0.1.4）。
+> 需要复现旧包时用 `-AppxVersion 0.1.3.0`，但不要用它覆盖已上架的版本号。
 
 生成自签名证书（仅本地测试用；商店提交时由微软重新签名）：
 
@@ -65,7 +65,7 @@ New-SelfSignedCertificate -Type Custom `
 Import-Certificate -FilePath .\BtBatteryBar_SelfSigned.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
 
 # 2. 安装包
-Add-AppxPackage -Path .\BtBatteryBar-0.1.3.0.msix
+Add-AppxPackage -Path .\BtBatteryBar-0.1.4.0.msix
 ```
 
 或直接双击 `.msix` 文件按提示安装。
@@ -73,5 +73,5 @@ Add-AppxPackage -Path .\BtBatteryBar-0.1.3.0.msix
 ## 提交到 Microsoft Store
 
 在 [Partner Center](https://partner.microsoft.com/dashboard) 提交时上传
-`BtBatteryBar-0.1.3.0.msix` 即可——清单中的 Identity 已与商店分配的
+`BtBatteryBar-0.1.4.0.msix` 即可——清单中的 Identity 已与商店分配的
 PFN / Store ID (`9P6547H7G37P`) 一致，微软会用商店证书重新签名。

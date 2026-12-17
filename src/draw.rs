@@ -4,18 +4,20 @@
 //! 对一块内存做单元测试（`canvas_tests`）：圆形边缘的覆盖率、字形不越界这类问题
 //! 在有窗口的环境里几乎无法稳定复现。
 
-
 use windows::Win32::Foundation::{COLORREF, SIZE};
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, GetTextExtentPoint32W, HFONT, SetBkMode, SetTextColor, TextOutW, TRANSPARENT,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateFontW, GetTextExtentPoint32W, HFONT, SetBkMode,
+    SetTextColor, TRANSPARENT, TextOutW,
 };
 
 use windows::core::w;
 
 use crate::model::Snapshot;
 use crate::theme;
+
+mod devices;
+pub(crate) use devices::{DeviceIconKind, device_icon};
 
 // ---------------------------------------------------------------------------
 /// 32bpp top-down DIB 头。
@@ -227,9 +229,8 @@ impl Canvas {
                 // IQ 的 rounded-box SDF（b = 半宽高）
                 let qx = (fx - cx).abs() - hx;
                 let qy = (fy - cy).abs() - hy;
-                let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
-                    + qx.max(qy).min(0.0)
-                    - r;
+                let d =
+                    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
                 let cover = if stroke <= 0.0 {
                     coverage(-d)
                 } else {
@@ -265,23 +266,29 @@ pub(crate) fn battery_glyph(
     // rounded_rect 对描边的 +0.5 对齐），1px 外壳才是一条实线而不是两列半透明。
     let wf = (w as f32).round();
     let hf = (h as f32).round();
-    let body = (wf * 0.84).round().max(4.0); // 右侧留给正极端子
-    let term = (wf - body).max(2.0);
+    let body = (wf * 0.84).round().max(4.0).min(wf); // 右侧留给正极端子
     let stroke = if h >= 15 { 2.0 } else { 1.0 };
     let radius = (hf * 0.28).max(1.5);
 
     cv.rounded_rect(x as f32, y as f32, body, hf, radius, stroke, shell);
 
-    let th = (hf * 0.4).round().max(2.0);
-    cv.rounded_rect(
-        x as f32 + body + 1.0,
-        y as f32 + (hf - th) * 0.5,
-        term,
-        th,
-        term * 0.4,
-        0.0,
-        shell,
-    );
+    // 正极端子必须落在传入的宽 w 之内：旧写法用 `wf - body` 再隔 1px，
+    // 最右一列会画到 x+w（越过图标盒子），与相邻电量文字/下一个设备的
+    // 热区重叠。这里按剩余空间截断。
+    let term_x = body + 1.0;
+    let term = wf - term_x;
+    if term >= 1.0 {
+        let th = (hf * 0.4).round().max(2.0);
+        cv.rounded_rect(
+            x as f32 + term_x,
+            y as f32 + (hf - th) * 0.5,
+            term,
+            th,
+            term * 0.4,
+            0.0,
+            shell,
+        );
+    }
 
     let Some((color, pct)) = fill else { return };
     let inset = stroke + 1.0;
@@ -296,15 +303,7 @@ pub(crate) fn battery_glyph(
     }
     // 有电就至少画 1px，免得 3% 看起来和 0% 一模一样
     let fw = (fw_max * pct / 100.0).round().max(1.0).min(fw_max);
-    cv.rounded_rect(
-        x as f32 + inset,
-        y as f32 + inset,
-        fw,
-        fh,
-        1.0,
-        0.0,
-        color,
-    );
+    cv.rounded_rect(x as f32 + inset, y as f32 + inset, fw, fh, 1.0, 0.0, color);
 }
 
 pub(crate) fn text_size(dc: HDC, s: &str) -> (i32, i32) {
@@ -317,8 +316,9 @@ pub(crate) fn text_size(dc: HDC, s: &str) -> (i32, i32) {
 }
 
 pub(crate) fn value_text(d: &crate::model::Device) -> String {
-    match d.battery {
+    match d.current_battery() {
         Some(v) => format!("{v}%"),
+        None if d.connected => "?".to_string(),
         None => "--".to_string(),
     }
 }
@@ -326,7 +326,7 @@ pub(crate) fn value_text(d: &crate::model::Device) -> String {
 pub(crate) fn worst_battery(snap: &Snapshot) -> Option<u8> {
     snap.devices
         .iter()
-        .filter_map(|d| d.battery)
+        .filter_map(|d| d.current_battery())
         .min()
 }
 
@@ -383,6 +383,32 @@ mod canvas_tests {
     }
 
     #[test]
+    fn strip_and_tray_only_use_live_percentages() {
+        let mut d = crate::model::Device {
+            name: "耳机".into(),
+            address: "A".into(),
+            is_le: true,
+            connected: false,
+            battery: Some(1),
+            status: "offline",
+            kind: "Headset",
+        };
+        assert_eq!(super::value_text(&d), "--");
+        let mut snap = crate::model::Snapshot::default();
+        snap.devices.push(d.clone());
+        d.connected = true;
+        d.battery = None;
+        assert_eq!(super::value_text(&d), "?");
+        snap.devices.push(d.clone());
+        assert_eq!(super::worst_battery(&snap), None);
+        d.battery = Some(64);
+        snap.devices.push(d.clone());
+        assert_eq!(super::worst_battery(&snap), Some(64));
+        d.battery = Some(0);
+        assert_eq!(super::value_text(&d), "0%");
+    }
+
+    #[test]
     fn coverage_is_half_at_the_boundary() {
         assert_eq!(coverage(0.0), 128);
         assert_eq!(coverage(0.5), 255);
@@ -418,11 +444,7 @@ mod canvas_tests {
         let mut cv = Canvas::new(buf.as_mut_ptr(), w, h);
         cv.clear(key);
         cv.rounded_rect(10.0, 10.0, 20.0, 10.0, 3.0, 1.0, col);
-        assert_eq!(
-            px(&buf, w, 10, 15),
-            col,
-            "左边线应整列满覆盖在 x=10 上"
-        );
+        assert_eq!(px(&buf, w, 10, 15), col, "左边线应整列满覆盖在 x=10 上");
         assert_eq!(px(&buf, w, 9, 15), key, "相邻列不该被劈掉一半");
         assert_eq!(px(&buf, w, 11, 15), key, "描边内部是空的");
         // 右边线同样对齐（宽 20 为整数 → 两条边同时落在像素中心线）

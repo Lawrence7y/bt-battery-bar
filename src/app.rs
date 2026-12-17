@@ -1,6 +1,10 @@
 //! Main application: poll loop, bottom strip window, tray icon, context menu.
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod panel;
+#[cfg(test)]
+mod preview;
+
 // `unsafe_op_in_unsafe_fn`（edition 2024 默认 warn）在这里被有意整体关闭：
 // 本模块的 `unsafe fn` 都是"整个函数体就是一层 raw Win32 调用"的薄封装，
 // 逐个操作加 `unsafe {}` 不会带来任何额外保证，只会在每个函数里再套一层。
@@ -9,27 +13,27 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreatePen,
-    CreateSolidBrush, DIB_RGB_COLORS, ClientToScreen, DeleteDC, DeleteObject, EndPaint, FillRect,
-    GetDC, GetDIBits, GetPixel, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, PS_SOLID,
-    PAINTSTRUCT, ROP_CODE, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode, TRANSPARENT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    EndPaint, FillRect, GetDC, GetDIBits, GetMonitorInfoW, GetPixel, HBRUSH, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+    PS_SOLID, ROP_CODE, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
     RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_DEVICENAME, RegisterRawInputDevices,
@@ -41,42 +45,40 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CheckMenuRadioItem, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    FindWindowW,
-    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetAncestor,
-    GetClientRect, GetCursorPos, GetMessageW, GetParent, GetWindowLongPtrW,
-    GetWindowRect, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, LoadCursorW,
-    MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    PostMessageW, PostQuitMessage,
+    FindWindowW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetAncestor, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect,
+    HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, LoadCursorW, MENU_ITEM_FLAGS, MF_BYCOMMAND,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SET_WINDOW_POS_FLAGS, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
+    SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
     SetLayeredWindowAttributes, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
-    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
-    WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_INPUT,
-    WM_KEYDOWN, WM_KILLFOCUS,
+    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_INPUT,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASS_STYLES, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::btreader;
 use crate::draw::{
-    Canvas, battery_glyph, bitmap_info_32bpp, create_font, draw_text, draw_text_soft, text_size,
-    value_text, worst_battery, write_bmp,
+    Canvas, DeviceIconKind, battery_glyph, bitmap_info_32bpp, create_font, device_icon, draw_text,
+    draw_text_soft, text_size, value_text, worst_battery, write_bmp,
 };
 use crate::hid;
 use crate::hidwatch;
+use crate::i18n::{is_zh, tr};
 use crate::icon;
 use crate::model::{Device, Snapshot};
 use crate::settings::Settings;
 use crate::theme;
 use crate::winsys::{
-    BASE_DPI, GAP_TRAY, LEFT_INSET, MIN_STRIP_WIDTH, Metrics, STRIP_HEIGHT, append_flags,
-    append_item, append_popup, checked_flag, fill_wchars, is_fullscreen_app_active,
-    max_strip_width, open_ms_settings, preset_label, set_autostart, strip_placement_in_taskbar,
+    BASE_DPI, LEFT_INSET, MIN_STRIP_WIDTH, Metrics, STRIP_HEIGHT, append_flags, append_item,
+    append_popup, checked_flag, fill_wchars, is_fullscreen_app_active, max_strip_width,
+    open_ms_settings, preset_label, set_autostart, strip_placement_in_taskbar,
     taskbar_client_geometry,
 };
 
@@ -99,7 +101,7 @@ const DEVICE_TIMER: usize = 2;
 /// blocking the UI thread.
 const RECREATE_TIMER: usize = 3;
 const RECREATE_RETRY_MS: u32 = 500;
-/// 形态=图标 时的悬停提示延时：给鼠标穿过多个设备留出时间，避免提示连闪。
+/// 两种形态共用悬停延时，避免扫过多个设备时提示连闪。
 const TIP_TIMER: usize = 4;
 const TIP_DELAY_MS: u32 = 400;
 /// 低电量提醒逐条弹出用的定时器：连弹多条气泡会互相覆盖，
@@ -117,13 +119,12 @@ const GLYPH_W: i32 = 17;
 const GLYPH_H: i32 = 10;
 const GLYPH_GAP: i32 = 6; // 字形 → 电量
 const GLYPH_DEV_GAP: i32 = 12;
+// ---- 设备图标形态：自绘设备轮廓 + 电量
+const DEV_ICON_W: i32 = 18;
+const DEV_ICON_H: i32 = 14;
+const DEV_ICON_GAP: i32 = 6; // 图标 → 电量
+const DEV_ICON_DEV_GAP: i32 = 12;
 static RAW_INPUT_LOGS: AtomicU32 = AtomicU32::new(0);
-
-// overflow "+n" affordance + full-device popup panel
-const OVERFLOW_PILL_MIN: i32 = 44; // reserved width for the "+n" label incl. gap
-const PANEL_ROW_H: i32 = 26;
-const PANEL_PAD: i32 = 10;
-const PANEL_GAP_X: i32 = 12;
 
 const MID_TOGGLE: usize = 1000;
 const MID_REFRESH: usize = 1002;
@@ -149,6 +150,10 @@ const MID_FONT_XL: usize = 1023;
 /// 形态切换（显示 → 形态）：文字 / 图标。
 const MID_STYLE_TEXT: usize = 1024;
 const MID_STYLE_GLYPH: usize = 1025;
+const MID_STYLE_DEVICES: usize = 1026;
+/// 主菜单里的「设备详情…」与「重置设备排序」入口（详情入口始终存在）。
+const MID_OPEN_DETAILS: usize = 1027;
+const MID_RESET_ORDER: usize = 1028;
 const MID_DEV_BASE: usize = 3100;
 /// 设备条目上限 = known_devices 上限。两个上限曾经不一致（16 vs 40），
 /// 导致记住的设备在菜单里根本管不了；现在统一，Windows 菜单自己会滚动。
@@ -156,12 +161,17 @@ const MAX_MENU_DEVICES: usize = crate::settings::MAX_KNOWN_DEVICES;
 /// 「某一台设备」的小菜单（条上右键命中设备时弹出）动作 id。
 const MID_DEV_ACT_HIDE: usize = 3400;
 const MID_DEV_ACT_RENAME: usize = 3401;
+const MID_MAIN_MENU: usize = 3402;
 /// 设备级低电量阈值：0 = 该设备静音，1 = 跟随全局，10/20/30 = 覆盖。
 const MID_DEV_ACT_LOW_MUTE: usize = 3410;
 const MID_DEV_ACT_LOW_GLOBAL: usize = 3411;
 const MID_DEV_ACT_LOW10: usize = 3412;
 const MID_DEV_ACT_LOW20: usize = 3413;
 const MID_DEV_ACT_LOW30: usize = 3414;
+/// 设备小菜单里的固定/取消固定与上移/下移。
+const MID_DEV_ACT_PIN: usize = 3415;
+const MID_DEV_ACT_MOVE_UP: usize = 3416;
+const MID_DEV_ACT_MOVE_DOWN: usize = 3417;
 /// 「重命名设备」子菜单条目 id 基址（避开 MID_DEV_BASE..+MAX_MENU_DEVICES=3116）。
 const MID_RENAME_BASE: usize = 3300;
 
@@ -188,7 +198,7 @@ pub struct App {
     hid_devs: Mutex<Vec<Device>>,
     hid_watch: Mutex<Option<hidwatch::Watcher>>,
     dirty: AtomicBool,
-    refresh_tx: Mutex<Option<Sender<()>>>,
+    refresh_tx: Mutex<Option<SyncSender<()>>>,
     last_low: Mutex<HashMap<String, Instant>>,
     pending_alerts: Mutex<Vec<String>>,
     name_font: AtomicI64,
@@ -203,7 +213,9 @@ pub struct App {
     /// 菜单是同步 TrackPopupMenu，返回后 on_command 立即消费。
     rename_items: Mutex<Vec<(String, String)>>,
     panel_hwnd: AtomicI64,
-    overflow_x: Mutex<(i32, i32)>, // client-coord [left, right) of the "+n" pill
+    panel_first: AtomicI32,
+    panel_rows: Mutex<Vec<String>>, // addresses of the rows actually painted
+    overflow_x: Mutex<(i32, i32)>,  // client-coord [left, right) of the "+n" pill
     layout: Mutex<StripLayout>,
     /// Current `Shell_TrayWnd` handle (0 when none / not discovered yet).
     taskbar_hwnd: AtomicI64,
@@ -233,11 +245,14 @@ pub struct App {
     text_pct: AtomicI32,
     /// 条的色键色 = 采样到的条背后底色；也是文字/图形抗锯齿边缘的混合对象。
     theme_key: AtomicU32,
-    /// 形态=图标：每个设备在客户区里的 [left, right) 热区（悬停提示用）。
+    /// 每个设备在客户区里的 [left, right) 热区，供悬停和右键共用。
     cells: Mutex<Vec<(i32, i32)>>,
+    /// 与 `cells` 一一对应的“上一帧实际绘制出来的设备地址”。
+    /// 右键用地址而不是 layout 下标定位设备，数据刷新与重排之间也不会点错。
+    cell_addrs: Mutex<Vec<String>>,
     /// 悬停提示窗口（0 = 尚未创建）。
     tip_hwnd: AtomicI64,
-    /// 悬停提示正在显示的文本（形态=图标 时是设备名）。
+    /// 悬停提示正在显示的设备名和状态。
     tip_text: Mutex<String>,
     /// 鼠标当前压在哪个设备热区上（-1 = 不在任何设备上）。
     hover_cell: AtomicI32,
@@ -249,6 +264,12 @@ pub struct App {
     /// 「某一台设备」小菜单当前作用的对象：(地址, 系统原名)。
     /// 与 settings_addrs / rename_items 同一模式：菜单是同步的，返回后立即消费。
     device_menu_target: Mutex<Option<(String, String)>>,
+    /// 弹出菜单（主菜单或设备小菜单）正在 TrackPopupMenu 中。
+    /// 面板的 WM_KILLFOCUS 看到它就不关闭：否则菜单一开面板就被失焦消息关掉。
+    menu_open: AtomicBool,
+    /// 测试期间禁止写用户设置文件（`LOCALAPPDATA` 真实路径）。
+    #[cfg(test)]
+    persist_silent: AtomicBool,
 }
 
 /// Where the strip window currently sits, in whichever coordinate space is
@@ -281,6 +302,42 @@ enum StripVisibility {
 /// the fullscreen auto-hide suppression. This is the ONLY policy that may
 /// request a ShowWindow/SWP_SHOWWINDOW for the main strip — embedding,
 /// healing and recreating must never show a strip the user hid.
+/// 条的三种显示形态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StripStyle {
+    Text,
+    Glyph,
+    Devices,
+}
+
+impl StripStyle {
+    fn from_settings(cfg: &Settings) -> Self {
+        if cfg.device_style() {
+            Self::Devices
+        } else if cfg.glyph_style() {
+            Self::Glyph
+        } else {
+            Self::Text
+        }
+    }
+}
+
+/// 菜单打开期间的守卫：Drop 时复位标志，即使中途提前 return 也不会卡在 true。
+struct MenuOpenGuard<'a>(&'a AtomicBool);
+
+impl<'a> MenuOpenGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for MenuOpenGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn strip_visibility(user_pref_visible: bool, fs_autohidden: bool) -> StripVisibility {
     if user_pref_visible && !fs_autohidden {
         StripVisibility::Shown
@@ -302,7 +359,10 @@ pub static APP: std::sync::OnceLock<Arc<App>> = std::sync::OnceLock::new();
 
 impl App {
     pub fn new() -> Arc<Self> {
-        let cfg = Settings::load();
+        Self::with_settings(Settings::load())
+    }
+
+    fn with_settings(cfg: Settings) -> Arc<Self> {
         let cfg_text_pct = cfg.text_pct() as i32;
         Arc::new(App {
             hwnd: AtomicI64::new(0),
@@ -325,6 +385,8 @@ impl App {
             settings_addrs: Mutex::new(Vec::new()),
             rename_items: Mutex::new(Vec::new()),
             panel_hwnd: AtomicI64::new(0),
+            panel_first: AtomicI32::new(0),
+            panel_rows: Mutex::new(Vec::new()),
             overflow_x: Mutex::new((0, 0)),
             layout: Mutex::new(StripLayout::default()),
             taskbar_hwnd: AtomicI64::new(0),
@@ -340,13 +402,23 @@ impl App {
             text_pct: AtomicI32::new(cfg_text_pct),
             theme_key: AtomicU32::new(theme::FALLBACK_KEY),
             cells: Mutex::new(Vec::new()),
+            cell_addrs: Mutex::new(Vec::new()),
             tip_hwnd: AtomicI64::new(0),
             tip_text: Mutex::new(String::new()),
             hover_cell: AtomicI32::new(-1),
             save_lock: Mutex::new(()),
             wm_activate: AtomicU32::new(0),
             device_menu_target: Mutex::new(None),
+            menu_open: AtomicBool::new(false),
+            #[cfg(test)]
+            persist_silent: AtomicBool::new(false),
         })
+    }
+
+    /// 测试专用：跳过 `Settings::save()`，不触碰用户真实的 settings.json。
+    #[cfg(test)]
+    pub(super) fn silence_persistence_for_tests(&self) {
+        self.persist_silent.store(true, Ordering::Relaxed);
     }
 
     /// 把内存里的设置写到磁盘。
@@ -355,8 +427,16 @@ impl App {
     /// 网络盘时，持锁同步写文件会卡住 UI 消息循环，也会连带阻塞轮询线程。
     /// `save_lock` 负责串行化，避免并发写同一个临时文件。
     fn persist_settings(&self) {
-        let snap = self.settings.lock().unwrap().clone();
+        #[cfg(test)]
+        if self.persist_silent.load(Ordering::Relaxed) {
+            return;
+        }
+        // 先拿 save_lock 再读 settings 快照，顺序不能反：若先 clone 再等锁，
+        // 另一个线程可能在你等锁期间改了配置并先写出新快照，随后你拿锁写出
+        // 手里的旧快照 —— 新配置就被覆盖了。拿锁后再读，最后写出的必然最新。
+        // 锁序固定为 save_lock -> settings；任何持 settings 锁的路径都不调用这里。
         let _writing = self.save_lock.lock().unwrap();
+        let snap = self.settings.lock().unwrap().clone();
         snap.save();
     }
 
@@ -434,7 +514,7 @@ impl App {
                 kind: "Headset",
             },
             Device {
-                name: "Xbox 手柄".to_string(),
+                name: tr("Xbox 手柄", "Xbox Controller").to_string(),
                 address: "AA:BB:CC:00:00:04".into(),
                 is_le: true,
                 connected: false,
@@ -478,7 +558,8 @@ impl App {
 
     pub fn request_refresh(&self) {
         if let Some(tx) = self.refresh_tx.lock().unwrap().as_ref() {
-            let _ = tx.send(());
+            // Bursts during a slow GATT read need just one follow-up scan.
+            let _ = tx.try_send(());
         }
         if let Some(w) = self.hid_watch.lock().unwrap().as_ref() {
             w.kick();
@@ -502,7 +583,7 @@ impl App {
         {
             let mut bt = self.bt_devs.lock().unwrap();
             for d in bt.iter_mut() {
-                if d.address == addr && d.connected {
+                if d.is_le && d.address == addr && d.connected {
                     d.battery = Some(pct);
                     d.status = "ok";
                     hit = true;
@@ -561,7 +642,7 @@ impl App {
             }
             // 档位优先设备级（右键那台设备 → 低电量阈值），其次全局。
             // `None` 表示这台设备不提醒（全局关掉，或设备级设成"不提醒"）。
-            if let Some(b) = d.battery
+            if let Some(b) = d.current_battery()
                 && let Some(threshold) = cfg.low_alert_for(&d.address)
                 && b <= threshold
             {
@@ -570,7 +651,7 @@ impl App {
                     .map(|t| t.elapsed() >= cooldown)
                     .unwrap_or(true);
                 if allow {
-                    alerts.push(format!("{}：{}%", d.name, b));
+                    alerts.push(low_battery_body(&d.name, b));
                     low.insert(d.address.clone(), now);
                 }
             }
@@ -620,6 +701,9 @@ impl App {
         let prev = self.fs_hidden.swap(fs, Ordering::Relaxed);
         if fs == prev {
             return;
+        }
+        if fs {
+            self.cancel_hover();
         }
         unsafe {
             if fs {
@@ -734,7 +818,7 @@ impl App {
                 self.paint();
                 self.capture_self(&crate::dblog::path().with_file_name("strip-self.bmp"));
             } else {
-                let (tx, rx) = channel::<()>();
+                let (tx, rx) = sync_channel(1);
                 *self.refresh_tx.lock().unwrap() = Some(tx);
                 {
                     let app = self.clone();
@@ -778,9 +862,7 @@ impl App {
             }
             self.teardown_resources();
             self.remove_tray_icon();
-            if let Some(h) = self.tray_hicon() {
-                let _ = DestroyIcon(h);
-            }
+            self.replace_tray_icon(None);
             let _ = DeleteObject(HGDIOBJ(self.name_font().0));
             let _ = DeleteObject(HGDIOBJ(self.value_font().0));
             msg.wParam.0 as i32
@@ -804,51 +886,42 @@ impl App {
         nid
     }
 
-    fn add_tray_icon(&self) {
-        let icon = icon::make_icon(None).unwrap();
-        // Explorer 重启后 finish_recreate() 会再调一次本函数：直接覆盖槽位
-        // 会丢掉上一个 HICON（连同它内部的两张位图），所以先释放。
-        if let Some(old) = self.tray_hicon() {
+    fn replace_tray_icon(&self, icon: Option<HICON>) {
+        let next = icon.map_or(0, |h| h.0 as i64);
+        let old = std::mem::replace(&mut *self.tray_icon.lock().unwrap(), next);
+        if old != 0 && old != next {
+            // HICON is a USER handle, not a GDI object.
             unsafe {
-                let _ = DestroyIcon(old);
+                let _ = DestroyIcon(HICON(old as _));
             }
-        }
-        *self.tray_icon.lock().unwrap() = icon.0 as i64;
-        let nid = self.notify_data(icon, "蓝牙电量");
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         }
     }
 
+    fn add_tray_icon(&self) {
+        // After Explorer restarts, restore the current snapshot immediately.
+        self.update_tray();
+    }
+
     fn update_tray(&self) {
-        let devices = self.visible_devices();
         let snap = Snapshot {
-            devices: devices.clone(),
-            scanned_at_ms: 0,
-            has_connected: devices.iter().any(|d| d.connected),
+            devices: self.visible_devices(),
+            ..Snapshot::default()
         };
-        let worst = worst_battery(&snap);
-        let icon = icon::make_icon(worst).unwrap();
-        {
-            let mut slot = self.tray_icon.lock().unwrap();
-            if *slot != 0 {
-                // 图标必须用 DestroyIcon：DeleteObject 对 CreateIconIndirect
-                // 生成的 HICON 无效（返回 FALSE），每个轮询周期会漏掉图标本体
-                // 及其内部两张位图 —— 实测每次 update_tray 稳定 +3 个 GDI 句柄。
-                unsafe {
-                    let _ = DestroyIcon(HICON(*slot as *mut core::ffi::c_void));
-                }
-            }
-            *slot = icon.0 as i64;
-        }
-        let tip = if snap.devices.is_empty() {
-            "无设备".to_string()
-        } else {
-            snap.status_summary()
+        let Ok(icon) = icon::make_icon(worst_battery(&snap)) else {
+            // Keep the previous icon if GDI is temporarily out of resources.
+            return;
         };
-        let nid = self.notify_data(icon, &tip);
+        let nid = self.notify_data(icon, &snap.status_summary());
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            // Explorer may already have discarded the entry even if we still
+            // own an icon. A failed modify is recoverable on the same tick.
+            if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+                || Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+            {
+                self.replace_tray_icon(Some(icon));
+            } else {
+                let _ = DestroyIcon(icon);
+            }
         }
     }
 
@@ -896,9 +969,24 @@ impl App {
             let rows = cfg.rows_for_settings(&live);
             let mut keep: Vec<Vec<u16>> = Vec::new();
 
-            append_item(m_display, MID_TOGGLE, w!("显示电量条"), cfg.strip_visible);
-            append_item(m_pos, MID_POS_LEFT, w!("靠左"), cfg.dock_left());
-            append_item(m_pos, MID_POS_RIGHT, w!("靠右"), !cfg.dock_left());
+            append_item(
+                m_display,
+                MID_TOGGLE,
+                crate::tw!("显示电量条", "Show battery strip"),
+                cfg.strip_visible,
+            );
+            append_item(
+                m_pos,
+                MID_POS_LEFT,
+                crate::tw!("靠左", "Align left"),
+                cfg.dock_left(),
+            );
+            append_item(
+                m_pos,
+                MID_POS_RIGHT,
+                crate::tw!("靠右", "Align right"),
+                !cfg.dock_left(),
+            );
             let _ = CheckMenuRadioItem(
                 m_pos,
                 MID_POS_LEFT as u32,
@@ -910,7 +998,7 @@ impl App {
                 } as u32,
                 MF_BYCOMMAND.0,
             );
-            append_popup(m_display, m_pos, w!("位置"));
+            append_popup(m_display, m_pos, crate::tw!("位置", "Position"));
 
             let Ok(m_font) = CreatePopupMenu() else {
                 return;
@@ -930,29 +1018,69 @@ impl App {
                 font_id as u32,
                 MF_BYCOMMAND.0,
             );
-            append_popup(m_display, m_font, w!("字号"));
+            append_popup(m_display, m_font, crate::tw!("字号", "Font size"));
 
             // 形态：文字（状态点 + 设备名 + 电量）/ 图标（电池字形 + 电量）
-            let glyph_now = cfg.glyph_style();
-            append_item(m_style, MID_STYLE_TEXT, w!("名称 + 电量"), !glyph_now);
-            append_item(m_style, MID_STYLE_GLYPH, w!("电池图标"), glyph_now);
+            // / 设备图标（自绘鼠标/键盘/耳机/手柄轮廓 + 电量）
+            let style_now = StripStyle::from_settings(&cfg);
+            append_item(
+                m_style,
+                MID_STYLE_TEXT,
+                crate::tw!("名称 + 电量", "Name + %"),
+                style_now == StripStyle::Text,
+            );
+            append_item(
+                m_style,
+                MID_STYLE_GLYPH,
+                crate::tw!("电池图标", "Battery icon"),
+                style_now == StripStyle::Glyph,
+            );
+            append_item(
+                m_style,
+                MID_STYLE_DEVICES,
+                crate::tw!("设备图标", "Device icons"),
+                style_now == StripStyle::Devices,
+            );
+            let style_id = match style_now {
+                StripStyle::Text => MID_STYLE_TEXT,
+                StripStyle::Glyph => MID_STYLE_GLYPH,
+                StripStyle::Devices => MID_STYLE_DEVICES,
+            };
             let _ = CheckMenuRadioItem(
                 m_style,
                 MID_STYLE_TEXT as u32,
-                MID_STYLE_GLYPH as u32,
-                if glyph_now { MID_STYLE_GLYPH } else { MID_STYLE_TEXT } as u32,
+                MID_STYLE_DEVICES as u32,
+                style_id as u32,
                 MF_BYCOMMAND.0,
             );
-            append_popup(m_display, m_style, w!("形态"));
+            append_popup(m_display, m_style, crate::tw!("形态", "Style"));
 
-            append_popup(root, m_display, w!("显示"));
+            append_popup(root, m_display, crate::tw!("显示", "Display"));
 
-            append_item(root, MID_REFRESH, w!("立即刷新"), false);
+            // 详情入口始终在主菜单里（即使当前没有任何设备 / 没有溢出）。
+            append_item(
+                root,
+                MID_OPEN_DETAILS,
+                crate::tw!("设备详情…", "Device details…"),
+                false,
+            );
+            append_item(
+                root,
+                MID_REFRESH,
+                crate::tw!("立即刷新", "Refresh now"),
+                false,
+            );
+            append_item(
+                root,
+                MID_RESET_ORDER,
+                crate::tw!("重置设备排序", "Reset device order"),
+                false,
+            );
 
             append_item(
                 m_dev,
                 MID_SHOW_OFFLINE,
-                w!("显示未连接 / 离线设备"),
+                crate::tw!("显示未连接 / 离线设备", "Show offline devices"),
                 cfg.show_offline,
             );
             let _ = AppendMenuW(m_dev, MF_SEPARATOR, 0, PCWSTR::null());
@@ -962,7 +1090,7 @@ impl App {
                     m_dev,
                     MENU_ITEM_FLAGS(MF_STRING.0 | MF_GRAYED.0),
                     0,
-                    "暂无设备",
+                    tr("暂无设备", "No devices"),
                     &mut keep,
                 );
             } else {
@@ -976,31 +1104,34 @@ impl App {
             // 设备数超过菜单上限时必须告知：否则第 17 台之后的设备既不能隐藏也不能重命名，
             // 而菜单里看不出任何截断痕迹。
             if rows.len() > MAX_MENU_DEVICES {
+                let more = menu_more_devices_text(rows.len() - MAX_MENU_DEVICES);
                 append_flags(
                     m_dev,
                     MENU_ITEM_FLAGS(MF_STRING.0 | MF_GRAYED.0),
                     0,
-                    &format!("还有 {} 台…", rows.len() - MAX_MENU_DEVICES),
+                    &more,
                     &mut keep,
                 );
             }
             let _ = AppendMenuW(m_dev, MF_SEPARATOR, 0, PCWSTR::null());
             // 「重命名设备」子菜单：条目显示当前生效名（有别名 → 别名（原名）），
             // 行数据（地址 + 系统原名）存入 rename_items 供 on_command 使用。
-            let Ok(m_rename) = CreatePopupMenu() else { return };
+            let Ok(m_rename) = CreatePopupMenu() else {
+                return;
+            };
             let mut rename_items: Vec<(String, String)> = Vec::new();
             if rows.is_empty() {
                 append_flags(
                     m_rename,
                     MENU_ITEM_FLAGS(MF_STRING.0 | MF_GRAYED.0),
                     0,
-                    "暂无设备",
+                    tr("暂无设备", "No devices"),
                     &mut keep,
                 );
             } else {
                 for (i, row) in rows.iter().take(MAX_MENU_DEVICES).enumerate() {
                     let label = match cfg.custom_name(&row.address) {
-                        Some(alias) => format!("{}（{}）", alias, row.name),
+                        Some(alias) => rename_menu_label(alias, &row.name),
                         None => row.name.clone(),
                     };
                     append_flags(
@@ -1015,21 +1146,37 @@ impl App {
             }
             *self.rename_items.lock().unwrap() = rename_items;
             if rows.len() > MAX_MENU_DEVICES {
+                let more = menu_more_devices_text(rows.len() - MAX_MENU_DEVICES);
                 append_flags(
                     m_rename,
                     MENU_ITEM_FLAGS(MF_STRING.0 | MF_GRAYED.0),
                     0,
-                    &format!("还有 {} 台…", rows.len() - MAX_MENU_DEVICES),
+                    &more,
                     &mut keep,
                 );
             }
-            append_popup(m_dev, m_rename, w!("重命名设备"));
+            append_popup(m_dev, m_rename, crate::tw!("重命名设备", "Rename device"));
             let _ = AppendMenuW(m_dev, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(m_dev, MID_BT_ADD, w!("添加 / 连接蓝牙设备"), false);
-            append_item(m_dev, MID_BT_DEVICES, w!("已连接的设备"), false);
-            append_popup(root, m_dev, w!("设备"));
+            append_item(
+                m_dev,
+                MID_BT_ADD,
+                crate::tw!("添加 / 连接蓝牙设备", "Add / connect Bluetooth device"),
+                false,
+            );
+            append_item(
+                m_dev,
+                MID_BT_DEVICES,
+                crate::tw!("已连接的设备", "Connected devices"),
+                false,
+            );
+            append_popup(root, m_dev, crate::tw!("设备", "Devices"));
 
-            append_item(m_alert, MID_NOTIFY, w!("低电量提醒"), cfg.notify_low);
+            append_item(
+                m_alert,
+                MID_NOTIFY,
+                crate::tw!("低电量提醒", "Low battery alert"),
+                cfg.notify_low,
+            );
             append_item(m_low, MID_LOW10, w!("10%"), cfg.low_battery_alert == 10);
             append_item(m_low, MID_LOW20, w!("20%"), cfg.low_battery_alert == 20);
             append_item(m_low, MID_LOW30, w!("30%"), cfg.low_battery_alert == 30);
@@ -1045,13 +1192,33 @@ impl App {
                 low_id as u32,
                 MF_BYCOMMAND.0,
             );
-            append_popup(m_alert, m_low, w!("阈值"));
-            append_popup(root, m_alert, w!("提醒"));
+            append_popup(m_alert, m_low, crate::tw!("阈值", "Threshold"));
+            append_popup(root, m_alert, crate::tw!("提醒", "Alerts"));
 
-            append_item(m_poll, MID_INT10, w!("10 秒"), cfg.poll_seconds == 10);
-            append_item(m_poll, MID_INT30, w!("30 秒"), cfg.poll_seconds == 30);
-            append_item(m_poll, MID_INT60, w!("1 分钟"), cfg.poll_seconds == 60);
-            append_item(m_poll, MID_INT300, w!("5 分钟"), cfg.poll_seconds == 300);
+            append_item(
+                m_poll,
+                MID_INT10,
+                crate::tw!("10 秒", "10 sec"),
+                cfg.poll_seconds == 10,
+            );
+            append_item(
+                m_poll,
+                MID_INT30,
+                crate::tw!("30 秒", "30 sec"),
+                cfg.poll_seconds == 30,
+            );
+            append_item(
+                m_poll,
+                MID_INT60,
+                crate::tw!("1 分钟", "1 min"),
+                cfg.poll_seconds == 60,
+            );
+            append_item(
+                m_poll,
+                MID_INT300,
+                crate::tw!("5 分钟", "5 min"),
+                cfg.poll_seconds == 300,
+            );
             let poll_id = match cfg.poll_seconds {
                 10 => MID_INT10,
                 30 => MID_INT30,
@@ -1065,30 +1232,39 @@ impl App {
                 poll_id as u32,
                 MF_BYCOMMAND.0,
             );
-            append_popup(root, m_poll, w!("轮询间隔"));
+            append_popup(root, m_poll, crate::tw!("轮询间隔", "Poll interval"));
 
-            append_item(root, MID_AUTOSTART, w!("开机自启动"), cfg.autostart);
+            append_item(
+                root,
+                MID_AUTOSTART,
+                crate::tw!("开机自启动", "Start with Windows"),
+                cfg.autostart,
+            );
             let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(root, MID_EXIT, w!("退出"), false);
+            append_item(root, MID_EXIT, crate::tw!("退出", "Exit"), false);
 
             let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            // Menus need a foreground owner to dismiss on outside clicks.
-            // When embedded, our strip is a WS_CHILD, so foreground goes to
-            // its root ancestor (the taskbar) instead of the child itself.
-            let root_hwnd = GetAncestor(self.hwnd(), GA_ROOT);
-            if !root_hwnd.0.is_null() {
-                let _ = SetForegroundWindow(root_hwnd);
-            }
-            let ret = TrackPopupMenu(
-                root,
-                TRACK_POPUP_MENU_FLAGS(TPM_RIGHTBUTTON.0 | TPM_RETURNCMD.0),
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd(),
-                None,
-            );
+            let ret = {
+                // 菜单打开期间面板的 WM_KILLFOCUS 不能把它关掉（守卫 Drop 即复位）。
+                let _menu = MenuOpenGuard::new(&self.menu_open);
+                let _ = GetCursorPos(&mut pt);
+                // Menus need a foreground owner to dismiss on outside clicks.
+                // When embedded, our strip is a WS_CHILD, so foreground goes to
+                // its root ancestor (the taskbar) instead of the child itself.
+                let root_hwnd = GetAncestor(self.hwnd(), GA_ROOT);
+                if !root_hwnd.0.is_null() {
+                    let _ = SetForegroundWindow(root_hwnd);
+                }
+                TrackPopupMenu(
+                    root,
+                    TRACK_POPUP_MENU_FLAGS(TPM_RIGHTBUTTON.0 | TPM_RETURNCMD.0),
+                    pt.x,
+                    pt.y,
+                    0,
+                    self.hwnd(),
+                    None,
+                )
+            };
             let _ = DestroyMenu(root);
             let _ = keep;
             // TrackPopupMenu enters its own modal loop; post a wake-up so the
@@ -1120,6 +1296,7 @@ impl App {
                 self.persist_settings();
                 self.mark_dirty();
             }
+            MID_MAIN_MENU => self.show_menu(),
             MID_REFRESH => self.request_refresh(),
             id if FONT_PRESETS.iter().any(|(pid, _)| *pid == id) => {
                 let pct = FONT_PRESETS
@@ -1138,9 +1315,11 @@ impl App {
                 self.mark_dirty();
                 self.layout_and_resize();
             }
-            MID_STYLE_TEXT | MID_STYLE_GLYPH => {
+            MID_STYLE_TEXT | MID_STYLE_GLYPH | MID_STYLE_DEVICES => {
                 let want = if id == MID_STYLE_GLYPH {
                     crate::settings::STYLE_GLYPH
+                } else if id == MID_STYLE_DEVICES {
+                    crate::settings::STYLE_DEVICES
                 } else {
                     crate::settings::STYLE_TEXT
                 };
@@ -1162,6 +1341,17 @@ impl App {
                 self.layout_and_resize();
                 unsafe {
                     let _ = InvalidateRect(self.hwnd(), None, false);
+                }
+            }
+            MID_OPEN_DETAILS => self.show_panel(),
+            MID_RESET_ORDER => {
+                let changed = {
+                    let mut cfg = self.settings.lock().unwrap();
+                    cfg.reset_device_order()
+                };
+                if changed {
+                    self.persist_settings();
+                    self.refresh_after_device_change();
                 }
             }
             MID_INT10 | MID_INT30 | MID_INT60 | MID_INT300 => {
@@ -1203,7 +1393,7 @@ impl App {
                     cfg.show_offline = !cfg.show_offline;
                 }
                 self.persist_settings();
-                self.mark_dirty();
+                self.refresh_after_device_change();
             }
             MID_LOW10 | MID_LOW20 | MID_LOW30 => {
                 let v = if id == MID_LOW10 {
@@ -1249,9 +1439,17 @@ impl App {
                     self.rename_device(&addr, &original);
                 }
             }
-            // 条上右键某台设备 → 小菜单
-            MID_DEV_ACT_HIDE | MID_DEV_ACT_RENAME | MID_DEV_ACT_LOW_MUTE
-            | MID_DEV_ACT_LOW_GLOBAL | MID_DEV_ACT_LOW10 | MID_DEV_ACT_LOW20 | MID_DEV_ACT_LOW30 => {
+            // 条上 / 面板里右键某台设备 → 小菜单
+            MID_DEV_ACT_HIDE
+            | MID_DEV_ACT_RENAME
+            | MID_DEV_ACT_PIN
+            | MID_DEV_ACT_MOVE_UP
+            | MID_DEV_ACT_MOVE_DOWN
+            | MID_DEV_ACT_LOW_MUTE
+            | MID_DEV_ACT_LOW_GLOBAL
+            | MID_DEV_ACT_LOW10
+            | MID_DEV_ACT_LOW20
+            | MID_DEV_ACT_LOW30 => {
                 let target = self.device_menu_target.lock().unwrap().clone();
                 let Some((addr, original)) = target else {
                     return;
@@ -1259,6 +1457,30 @@ impl App {
                 match id {
                     MID_DEV_ACT_HIDE => self.hide_device(&addr),
                     MID_DEV_ACT_RENAME => self.rename_device(&addr, &original),
+                    MID_DEV_ACT_PIN => {
+                        let changed = {
+                            let mut cfg = self.settings.lock().unwrap();
+                            cfg.toggle_pin(&addr)
+                        };
+                        if changed {
+                            self.persist_settings();
+                            self.refresh_after_device_change();
+                        }
+                    }
+                    MID_DEV_ACT_MOVE_UP | MID_DEV_ACT_MOVE_DOWN => {
+                        let dir = if id == MID_DEV_ACT_MOVE_UP { -1 } else { 1 };
+                        // 先取当前可见设备（内部会短暂锁 settings），
+                        // 再进 settings 锁调用 move_device —— 不能反过来。
+                        let visible = self.visible_devices();
+                        let changed = {
+                            let mut cfg = self.settings.lock().unwrap();
+                            cfg.move_device(&addr, dir, &visible)
+                        };
+                        if changed {
+                            self.persist_settings();
+                            self.refresh_after_device_change();
+                        }
+                    }
                     _ => {
                         let value = match id {
                             MID_DEV_ACT_LOW_MUTE => Some(0u8),
@@ -1314,44 +1536,102 @@ impl App {
     }
 
     /// 客户区 x 坐标命中了第几台设备（用绘制时记录的 cells 热区）。
-    /// cells 只在有设备时才有内容，且两种形态（文字/图标）都会填。
+    /// cells/cell_addrs 只在有设备时才有内容，三种形态（文字/图标/设备图标）都会填。
     fn device_index_at(&self, x: i32) -> Option<usize> {
         // 先取设备数再锁 cells：避免"持 cells 锁时又去锁 layout"的嵌套顺序。
-        let n = self.cached_layout().devices.len();
+        let n = self.cell_addrs.lock().unwrap().len();
         let cells = self.cells.lock().unwrap();
         cell_index_at(&cells, n, x)
     }
 
-    /// 条上右键命中某台设备时弹的小菜单：隐藏 / 改名 / 单独的低电量阈值。
-    ///
-    /// 为什么值得单独做一个菜单：设备一多，"隐藏这一台"要进
-    /// 设备 ▸ 数第 N 项；而"耳机 20% 该提醒、鼠标 5% 才提醒"这种需求
-    /// 只有按设备设阈值才表达得出来。
-    /// 面板客户区 y 命中了第几行（与 paint_panel 的行几何严格对应：
-    /// `y = st(PANEL_PAD) + i * st(PANEL_ROW_H)`）。
-    /// 把一台设备从条上隐藏（面板点行、条上小菜单共用）。
+    /// 右键命中热区里**实际绘制出来**的设备地址（不是当前 layout 的同下标）。
+    fn painted_address_at(&self, x: i32) -> Option<String> {
+        let idx = self.device_index_at(x)?;
+        self.cell_addrs.lock().unwrap().get(idx).cloned()
+    }
+
+    /// 面板当前可见才重算/重绘它；隐藏（或从未创建）时什么都不做。
+    fn refresh_panel_if_open(&self) {
+        let p = self.panel_hwnd.load(Ordering::Relaxed);
+        if p != 0 && unsafe { IsWindowVisible(HWND(p as _)).as_bool() } {
+            self.size_and_paint_panel();
+        }
+    }
+
+    /// 固定/排序/显隐变化后的统一刷新：条与面板都要立即反映新顺序，
+    /// 悬停索引/热区已经变化，旧提示先取消。
+    fn refresh_after_device_change(&self) {
+        self.cancel_hover();
+        self.mark_dirty();
+        self.layout_and_resize();
+        self.refresh_panel_if_open();
+        let hwnd = self.hwnd();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+    }
+
+    /// 把一台设备从条与面板里隐藏（明确命令：设备小菜单 / 主菜单设备列表）。
     fn hide_device(&self, address: &str) {
+        self.cancel_hover();
         {
             let mut cfg = self.settings.lock().unwrap();
             cfg.set_shown(address, false);
         }
         self.persist_settings();
-        self.mark_dirty();
-        self.layout_and_resize();
+        self.refresh_after_device_change();
     }
 
-    fn show_device_menu(&self, idx: usize) {
-        let dev = self.cached_layout().devices.get(idx).cloned();
-        let Some(dev) = dev else { return };
-        // 菜单里显示"当前生效名"（有别名用别名），并保留系统原名做重命名提示。
-        let (shown_name, original) = {
+    /// 设备小菜单：隐藏 / 改名 / 固定 / 上移 / 下移 / 单独的低电量阈值。
+    ///
+    /// 所有入口都按**地址**定位设备：
+    /// - 条上右键用上一帧实际绘制的 `cell_addrs`；
+    /// - 面板右键用 `panel_rows` 里实际绘制的地址（滚动后也不会点错行）；
+    /// - `owner` 传入面板窗口时，菜单以面板为 owner，菜单期间的面板失焦由
+    ///   `menu_open` 标志吸收，不会把面板和菜单互相吞掉。
+    fn show_device_menu_for_addr(&self, address: &str, owner: Option<HWND>) {
+        // 先把 current visible 拿出来（锁在函数返回时已释放），再进 settings 锁；
+        // move_device 需要它，但严禁持 settings 锁时再调用 visible_devices。
+        let visible = self.visible_devices();
+        let live = self.live_devices();
+        let (shown_name, original, pinned, can_up, can_down) = {
             let cfg = self.settings.lock().unwrap();
-            (
-                cfg.custom_name(&dev.address).unwrap_or(&dev.name).to_string(),
-                dev.name.clone(),
-            )
+            let original = live
+                .iter()
+                .find(|d| d.address.eq_ignore_ascii_case(address))
+                .map(|d| d.name.clone())
+                .or_else(|| {
+                    cfg.known_devices
+                        .iter()
+                        .find(|k| k.address.eq_ignore_ascii_case(address))
+                        .map(|k| k.name.clone())
+                })
+                .unwrap_or_else(|| address.to_string());
+            let shown_name = cfg
+                .custom_name(address)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| original.clone());
+            let pinned = cfg.is_pinned(address);
+            let pos = visible
+                .iter()
+                .position(|d| d.address.eq_ignore_ascii_case(address));
+            let movable = |dir: i32| -> bool {
+                let Some(i) = pos else { return false };
+                let j = i as i32 + dir;
+                if j < 0 || j as usize >= visible.len() {
+                    return false;
+                }
+                cfg.is_pinned(&visible[j as usize].address) == pinned
+            };
+            (shown_name, original, pinned, movable(-1), movable(1))
         };
-        *self.device_menu_target.lock().unwrap() = Some((dev.address.clone(), original));
+        *self.device_menu_target.lock().unwrap() = Some((address.to_string(), original));
+
+        let panel_hwnd = HWND(self.panel_hwnd.load(Ordering::Relaxed) as _);
+        let panel_owner = owner.filter(|h| !panel_hwnd.0.is_null() && h.0 == panel_hwnd.0);
+        let was_panel_fg = panel_owner.is_some_and(|h| unsafe { GetForegroundWindow() == h });
 
         unsafe {
             let Ok(root) = CreatePopupMenu() else { return };
@@ -1365,13 +1645,11 @@ impl App {
             // 存 0 = 不提醒，存 v = v。三者互斥，不会出现两个勾。
             let stored = {
                 let cfg = self.settings.lock().unwrap();
-                cfg.device_low_alert
-                    .get(&dev.address.to_lowercase())
-                    .copied()
+                cfg.device_low_alert.get(&address.to_lowercase()).copied()
             };
             for (id, label, value) in [
-                (MID_DEV_ACT_LOW_MUTE, "不提醒", Some(0u8)),
-                (MID_DEV_ACT_LOW_GLOBAL, "跟随全局", None),
+                (MID_DEV_ACT_LOW_MUTE, tr("不提醒", "Don't alert"), Some(0u8)),
+                (MID_DEV_ACT_LOW_GLOBAL, tr("跟随全局", "Use global"), None),
                 (MID_DEV_ACT_LOW10, "10%", Some(10)),
                 (MID_DEV_ACT_LOW20, "20%", Some(20)),
                 (MID_DEV_ACT_LOW30, "30%", Some(30)),
@@ -1387,40 +1665,112 @@ impl App {
                 root,
                 MENU_ITEM_FLAGS(MF_STRING.0),
                 MID_DEV_ACT_HIDE,
-                &format!("隐藏「{shown_name}」"),
+                &hide_device_menu_text(&shown_name),
                 &mut keep,
             );
             append_flags(
                 root,
                 MENU_ITEM_FLAGS(MF_STRING.0),
                 MID_DEV_ACT_RENAME,
-                "重命名…",
+                tr("重命名…", "Rename…"),
                 &mut keep,
             );
             let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
-            append_popup(root, m_low, w!("低电量提醒"));
+            let pin_label = if pinned {
+                tr("取消固定", "Unpin")
+            } else {
+                tr("固定到前面", "Pin to top")
+            };
+            append_flags(
+                root,
+                MENU_ITEM_FLAGS(MF_STRING.0),
+                MID_DEV_ACT_PIN,
+                pin_label,
+                &mut keep,
+            );
+            let up_flags = MENU_ITEM_FLAGS(MF_STRING.0 | if can_up { 0 } else { MF_GRAYED.0 });
+            append_flags(
+                root,
+                up_flags,
+                MID_DEV_ACT_MOVE_UP,
+                tr("上移", "Move up"),
+                &mut keep,
+            );
+            let down_flags = MENU_ITEM_FLAGS(MF_STRING.0 | if can_down { 0 } else { MF_GRAYED.0 });
+            append_flags(
+                root,
+                down_flags,
+                MID_DEV_ACT_MOVE_DOWN,
+                tr("下移", "Move down"),
+                &mut keep,
+            );
+            let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
+            append_popup(root, m_low, crate::tw!("低电量提醒", "Low battery alert"));
+            // 透明区域可能由 Explorer 接收点击，保留通向全局设置的入口。
+            let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
+            append_item(
+                root,
+                MID_MAIN_MENU,
+                crate::tw!("主菜单…", "Main menu…"),
+                false,
+            );
 
             let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let root_hwnd = GetAncestor(self.hwnd(), GA_ROOT);
-            if !root_hwnd.0.is_null() {
-                let _ = SetForegroundWindow(root_hwnd);
-            }
-            let ret = TrackPopupMenu(
-                root,
-                TRACK_POPUP_MENU_FLAGS(TPM_RIGHTBUTTON.0 | TPM_RETURNCMD.0),
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd(),
-                None,
-            );
+            let ret = {
+                let _menu = MenuOpenGuard::new(&self.menu_open);
+                let _ = GetCursorPos(&mut pt);
+                let foreground = panel_owner.unwrap_or_else(|| {
+                    let root_hwnd = GetAncestor(self.hwnd(), GA_ROOT);
+                    if root_hwnd.0.is_null() {
+                        self.hwnd()
+                    } else {
+                        root_hwnd
+                    }
+                });
+                let _ = SetForegroundWindow(foreground);
+                let menu_owner = panel_owner.unwrap_or(self.hwnd());
+                TrackPopupMenu(
+                    root,
+                    TRACK_POPUP_MENU_FLAGS(TPM_RIGHTBUTTON.0 | TPM_RETURNCMD.0),
+                    pt.x,
+                    pt.y,
+                    0,
+                    menu_owner,
+                    None,
+                )
+            };
             let _ = DestroyMenu(root);
             let _ = keep;
             let _ = PostMessageW(self.hwnd(), WM_NULL, WPARAM(0), LPARAM(0));
             if ret.0 != 0 {
                 self.on_command(ret.0 as usize);
+                if let Some(p) = panel_owner
+                    && was_panel_fg
+                    && IsWindowVisible(p).as_bool()
+                    && GetForegroundWindow() != p
+                {
+                    // 命令执行后回到面板，用户可继续连续固定/移动/隐藏。
+                    let _ = SetForegroundWindow(p);
+                }
+            } else if let Some(p) = panel_owner
+                && was_panel_fg
+                && IsWindowVisible(p).as_bool()
+                && GetForegroundWindow() != p
+            {
+                // 点击菜单外面把菜单关掉：面板也一起收起（Focus 已不在我们这里）。
+                self.hide_panel();
             }
+        }
+    }
+
+    /// 兼容旧调用点的按 layout 下标入口。
+    /// 真实交互（条/面板右键）都改用 `painted_address_at` / `panel_rows` 里
+    /// 记录的实际绘制地址再进这里。
+    #[allow(dead_code)]
+    fn show_device_menu(&self, idx: usize) {
+        if let Some(dev) = self.cached_layout().devices.get(idx) {
+            let addr = dev.address.clone();
+            self.show_device_menu_for_addr(&addr, None);
         }
     }
 
@@ -1457,7 +1807,11 @@ impl App {
             if GetWindowRect(hwnd, &mut rect).is_err() {
                 return None;
             }
-            (rect.top + (rect.bottom - rect.top) / 2, rect.right, rect.left)
+            (
+                rect.top + (rect.bottom - rect.top) / 2,
+                rect.right,
+                rect.left,
+            )
         };
         if right - left <= 1 || rect.bottom - rect.top <= 1 {
             return None;
@@ -1505,6 +1859,10 @@ impl App {
             self.apply_color_key();
             unsafe {
                 let _ = InvalidateRect(self.hwnd(), None, false);
+                let panel = self.panel_hwnd.load(Ordering::Relaxed);
+                if panel != 0 {
+                    let _ = InvalidateRect(HWND(panel as _), None, false);
+                }
             }
         }
     }
@@ -1763,6 +2121,7 @@ impl App {
 
     /// 销毁悬停提示（条被 Explorer 拆掉 / 正常退出时用），防止它留在屏幕上。
     fn destroy_tip(&self) {
+        self.cancel_hover();
         let t = self.tip_hwnd.swap(0, Ordering::Relaxed);
         if t != 0 {
             unsafe {
@@ -1831,8 +2190,8 @@ impl App {
             );
             if !visible {
                 let _ = ShowWindow(hwnd, SW_HIDE);
-                // 条藏了，贴在它上方的悬停提示不能留在屏幕上。
-                self.hide_tip();
+                // 条藏了，已排队的悬停定时器也要取消。
+                self.cancel_hover();
             }
         }
     }
@@ -1890,54 +2249,63 @@ impl App {
             let mut all = self.visible_devices();
             // 别名只在显示层生效：条与溢出面板用别名；菜单/托盘提示/低电量
             // 提醒读原始快照，保持系统原名（spec §4）。
-            let glyph = {
+            let style = {
                 let cfg = self.settings.lock().unwrap();
                 cfg.apply_display_names(&mut all);
-                cfg.glyph_style()
+                StripStyle::from_settings(&cfg)
             };
             // 工作区读失败时 max_strip_width() 会是 0，.min(0) 会做出 0 像素宽的窗口；
             // 至少留一个最小条宽。
-            let max_w = max_strip_width().max(m.st(MIN_STRIP_WIDTH));
-            let dev_gap = if glyph { GLYPH_DEV_GAP } else { DEV_GAP };
-            let mut chosen: Vec<Device> = Vec::new();
-            let mut w = 0i32;
-            let mut overflow = 0usize;
-            for (i, d) in all.iter().enumerate() {
+            let mut max_w = max_strip_width().max(m.st(MIN_STRIP_WIDTH));
+            if self.embedded.load(Ordering::Relaxed)
+                && let Some((tb, tray)) = taskbar_client_geometry()
+            {
+                max_w = strip_placement_in_taskbar(tb, tray, false, max_w, &m).2;
+            }
+            let dev_gap = match style {
+                StripStyle::Glyph => GLYPH_DEV_GAP,
+                StripStyle::Devices => DEV_ICON_DEV_GAP,
+                StripStyle::Text => DEV_GAP,
+            };
+            let mut widths = Vec::with_capacity(all.len());
+            for d in &all {
                 let oldp = SelectObject(dc, HGDIOBJ(self.value_font().0));
                 let (vw, _) = text_size(dc, &value_text(d));
                 let _ = SelectObject(dc, oldp);
-                // 图标形态不量设备名 —— 条上根本不画它（只在悬停提示里出现）。
-                let body = if glyph {
-                    m.st(GLYPH_W) + m.st(GLYPH_GAP) + vw
-                } else {
-                    let oldn = SelectObject(dc, HGDIOBJ(self.name_font().0));
-                    let (tw, _) = text_size(dc, &d.name);
-                    let _ = SelectObject(dc, oldn);
-                    m.st(DOT) + m.st(DOT_GAP) + tw + m.st(NAME_GAP) + vw
+                // 图标/设备图标形态不量设备名 —— 条上根本不画它（只在悬停提示里出现）。
+                let body = match style {
+                    StripStyle::Devices => m.st(DEV_ICON_W) + m.st(DEV_ICON_GAP) + vw,
+                    StripStyle::Glyph => m.st(GLYPH_W) + m.st(GLYPH_GAP) + vw,
+                    StripStyle::Text => {
+                        let oldn = SelectObject(dc, HGDIOBJ(self.name_font().0));
+                        let (tw, _) = text_size(dc, &d.name);
+                        let _ = SelectObject(dc, oldn);
+                        m.st(DOT) + m.st(DOT_GAP) + tw + m.st(NAME_GAP) + vw
+                    }
                 };
-                let item_w = if i == 0 { 0 } else { m.st(dev_gap) } + body;
-                let more_after = all.len() - i > 1;
-                // Reserve room for the "+n" label whenever something might be cut.
-                let reserve = if more_after {
-                    m.st(OVERFLOW_PILL_MIN)
-                } else {
-                    0
-                };
-                if w + item_w + reserve > max_w - m.st(MARGIN_X) * 2 {
-                    overflow = all.len() - i;
-                    break;
-                }
-                w += item_w;
-                chosen.push(d.clone());
+                widths.push(body);
             }
-            if overflow > 0 {
-                w += m.st(dev_gap) + m.st(OVERFLOW_PILL_MIN);
-            }
+            let (shown, w) = if all.is_empty() {
+                // 空状态按当前语言实际文案测宽（No devices 比中文更长），避免被条宽裁切。
+                let oldn = SelectObject(dc, HGDIOBJ(self.name_font().0));
+                let (tw, _) = text_size(dc, empty_strip_text());
+                let _ = SelectObject(dc, oldn);
+                (0, tw)
+            } else {
+                let old = SelectObject(dc, HGDIOBJ(self.value_font().0));
+                let fitted = fit_strip(&widths, max_w - m.st(MARGIN_X) * 2, m.st(dev_gap), |n| {
+                    text_size(dc, &format!("+{n}")).0
+                });
+                let _ = SelectObject(dc, old);
+                fitted
+            };
             let _ = ReleaseDC(HWND::default(), dc);
+            let overflow = all.len() - shown;
+            all.truncate(shown);
             StripLayout {
-                devices: chosen,
+                devices: all,
                 overflow,
-                width: (w + m.st(MARGIN_X) * 2).max(m.st(80)).min(max_w),
+                width: strip_width_for_content(w, m.st(MARGIN_X), m.st(80), max_w),
             }
         }
     }
@@ -1976,9 +2344,15 @@ impl App {
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let w = rc.right.max(1);
-            let h = rc.bottom.max(1);
+            self.paint_strip_dc(hdc, rc.right.max(1), rc.bottom.max(1));
+            let _ = EndPaint(hwnd, &ps);
+        }
+    }
 
+    /// 把条的内容真正画进 `hdc`（尺寸 `w x h`）。
+    /// 真实绘制传 BeginPaint 的 window DC；离屏预览测试传内存 DC（选好 DIB）。
+    pub(super) fn paint_strip_dc(&self, hdc: HDC, w: i32, h: i32) {
+        unsafe {
             // 32bpp top-down DIB：同一块内存既给 GDI 画抗锯齿文字，也让我们直接
             // 写像素画抗锯齿图形（GDI 的 Ellipse / RoundRect 都是硬边的）。
             let md = CreateCompatibleDC(hdc);
@@ -1988,7 +2362,6 @@ impl App {
                 Ok(b) => b,
                 Err(_) => {
                     let _ = DeleteDC(md);
-                    let _ = EndPaint(hwnd, &ps);
                     return;
                 }
             };
@@ -2005,109 +2378,176 @@ impl App {
 
             let layout = self.cached_layout();
             let devices = &layout.devices;
-            let (low_alert, glyph) = {
+            let (low_alert, style) = {
                 let cfg = self.settings.lock().unwrap();
-                (cfg.low_battery_alert, cfg.glyph_style())
+                (cfg.low_battery_alert, StripStyle::from_settings(&cfg))
             };
-            let dev_gap = if glyph { GLYPH_DEV_GAP } else { DEV_GAP };
+            let dev_gap = match style {
+                StripStyle::Glyph => GLYPH_DEV_GAP,
+                StripStyle::Devices => DEV_ICON_DEV_GAP,
+                StripStyle::Text => DEV_GAP,
+            };
             let cy = h / 2;
             let m = self.metrics();
             // 每次重画都先清掉上一条的 "+n" 热区：否则溢出消失后旧热区仍在，
             // 点到条上会莫名其妙弹出设备面板（而不是"立即刷新"）。
             *self.overflow_x.lock().unwrap() = (0, 0);
             let mut cells: Vec<(i32, i32)> = Vec::new();
+            let mut cell_addrs: Vec<String> = Vec::new();
             let mut cx = m.st(MARGIN_X);
 
-            if devices.is_empty() {
+            if devices.is_empty() && layout.overflow == 0 {
+                let empty = empty_strip_text();
                 let old = SelectObject(md, HGDIOBJ(self.name_font().0));
-                let (_, th) = text_size(md, "暂无设备");
-                draw_text_soft(md, cx, cy - th / 2, "暂无设备", theme.fg_dim, theme.shadow);
+                let (_, th) = text_size(md, empty);
+                draw_text_soft(md, cx, cy - th / 2, empty, theme.fg_dim, theme.shadow);
                 let _ = SelectObject(md, old);
-            } else if glyph {
-                // 形态「图标」：迷你电池字形 + 电量。设备名不占条宽，走悬停提示。
-                let gw = m.st(GLYPH_W);
-                let gh = m.st(GLYPH_H);
-                for (i, d) in devices.iter().enumerate() {
-                    cx += if i == 0 { 0 } else { m.st(dev_gap) };
-                    let cell_left = cx;
-                    let shell = theme.accent(d.connected, d.battery, low_alert);
-                    let fill = if d.connected {
-                        d.battery.map(|v| (theme.state(true, Some(v), low_alert), v))
-                    } else {
-                        None
-                    };
-                    // 字形只是细描边，壁纸透出来的花底上容易丢：先垫一层软阴影。
-                    battery_glyph(
-                        &mut cv,
-                        cx + 1,
-                        cy - gh / 2 + 1,
-                        gw,
-                        gh,
-                        theme.shadow,
-                        None,
-                    );
-                    battery_glyph(&mut cv, cx, cy - gh / 2, gw, gh, shell, fill);
-                    cx += gw + m.st(GLYPH_GAP);
-
-                    let vtext = value_text(d);
-                    let vcol = theme.accent(d.connected, d.battery, low_alert);
-                    let old = SelectObject(md, HGDIOBJ(self.value_font().0));
-                    let (vw, vh) = text_size(md, &vtext);
-                    draw_text_soft(md, cx, cy - vh / 2, &vtext, vcol, theme.shadow);
-                    let _ = SelectObject(md, old);
-                    cx += vw;
-                    cells.push((cell_left, cx));
-                }
             } else {
-                // 形态「文字」：状态点 + 设备名 + 电量。没有容器、没有描边 ——
-                // 对比度交给任务栏明暗采样（theme()），描边只会把字糊掉。
-                for (i, d) in devices.iter().enumerate() {
-                    cx += if i == 0 { 0 } else { m.st(dev_gap) };
+                match style {
+                    StripStyle::Glyph => {
+                        // 形态「图标」：迷你电池字形 + 电量。设备名不占条宽，走悬停提示。
+                        let gw = m.st(GLYPH_W);
+                        let gh = m.st(GLYPH_H);
+                        for (i, d) in devices.iter().enumerate() {
+                            cx += if i == 0 { 0 } else { m.st(dev_gap) };
+                            let cell_left = cx;
+                            let battery = d.current_battery();
+                            let shell = theme.accent(d.connected, battery, low_alert);
+                            let fill = battery.map(|v| (theme.state(true, Some(v), low_alert), v));
+                            // 字形只是细描边，壁纸透出来的花底上容易丢：先垫一层软阴影。
+                            battery_glyph(
+                                &mut cv,
+                                cx + 1,
+                                cy - gh / 2 + 1,
+                                gw,
+                                gh,
+                                theme.shadow,
+                                None,
+                            );
+                            battery_glyph(&mut cv, cx, cy - gh / 2, gw, gh, shell, fill);
+                            cx += gw + m.st(GLYPH_GAP);
 
-                    let dot = m.st(DOT);
-                    let dcol = theme.state(d.connected, d.battery, low_alert);
-                    // 圆心落在像素中心线（y+0.5）上，圆的上下顶点才是实的
-                    cv.disc(
-                        cx as f32 + dot as f32 / 2.0,
-                        cy as f32 + 0.5,
-                        dot as f32 / 2.0,
-                        dcol,
-                    );
-                    cx += dot + m.st(DOT_GAP);
+                            let vtext = value_text(d);
+                            let vcol = shell;
+                            let old = SelectObject(md, HGDIOBJ(self.value_font().0));
+                            let (vw, vh) = text_size(md, &vtext);
+                            draw_text_soft(md, cx, cy - vh / 2, &vtext, vcol, theme.shadow);
+                            let _ = SelectObject(md, old);
+                            cx += vw;
+                            cells.push((cell_left, cx));
+                            cell_addrs.push(d.address.clone());
+                        }
+                    }
+                    StripStyle::Devices => {
+                        // 形态「设备图标」：自绘设备轮廓（鼠标/键盘/耳机/手柄…，
+                        // 其它类型回退电池字形）+ 电量百分比；深浅色/低电量/0%/?/--
+                        // 都沿用与其它形态相同的主题色与 value_text 语义。
+                        let iw = m.st(DEV_ICON_W);
+                        let ih = m.st(DEV_ICON_H);
+                        for (i, d) in devices.iter().enumerate() {
+                            cx += if i == 0 { 0 } else { m.st(dev_gap) };
+                            let cell_left = cx;
+                            let battery = d.current_battery();
+                            let shell = theme.accent(d.connected, battery, low_alert);
+                            let kind = DeviceIconKind::from_kind(d.kind);
+                            let icon_y = cy - ih / 2;
+                            let fill = if kind == DeviceIconKind::Battery {
+                                battery.map(|v| (theme.state(true, Some(v), low_alert), v))
+                            } else {
+                                None
+                            };
+                            // 细轮廓在壁纸花底上容易丢：与电池字形一样先垫 1px 软阴影。
+                            device_icon(
+                                &mut cv,
+                                kind,
+                                cx + 1,
+                                icon_y + 1,
+                                iw,
+                                ih,
+                                theme.shadow,
+                                None,
+                            );
+                            device_icon(&mut cv, kind, cx, icon_y, iw, ih, shell, fill);
+                            cx += iw + m.st(DEV_ICON_GAP);
 
-                    let name_col = if d.connected { theme.fg } else { theme.fg_dim };
-                    let old = SelectObject(md, HGDIOBJ(self.name_font().0));
-                    let (tw, th) = text_size(md, &d.name);
-                    draw_text_soft(md, cx, cy - th / 2, &d.name, name_col, theme.shadow);
-                    let _ = SelectObject(md, old);
-                    cx += tw + m.st(NAME_GAP);
+                            let vtext = value_text(d);
+                            let vcol = match battery {
+                                None => theme.fg_dim,
+                                Some(v) if v <= low_alert => theme.state_low,
+                                Some(_) => theme.fg,
+                            };
+                            let old = SelectObject(md, HGDIOBJ(self.value_font().0));
+                            let (vw, vh) = text_size(md, &vtext);
+                            draw_text_soft(md, cx, cy - vh / 2, &vtext, vcol, theme.shadow);
+                            let _ = SelectObject(md, old);
+                            cx += vw;
+                            cells.push((cell_left, cx));
+                            cell_addrs.push(d.address.clone());
+                        }
+                    }
+                    StripStyle::Text => {
+                        // 形态「文字」：状态点 + 设备名 + 电量。没有容器、没有描边 ——
+                        // 对比度交给任务栏明暗采样（theme()），描边只会把字糊掉。
+                        for (i, d) in devices.iter().enumerate() {
+                            cx += if i == 0 { 0 } else { m.st(dev_gap) };
 
-                    let vtext = value_text(d);
-                    let vcol = match d.battery {
-                        None => theme.fg_dim,
-                        Some(v) if v <= low_alert => theme.state_low,
-                        Some(_) => theme.fg,
-                    };
-                    let old2 = SelectObject(md, HGDIOBJ(self.value_font().0));
-                    let (vw, vh) = text_size(md, &vtext);
-                    draw_text_soft(md, cx, cy - vh / 2, &vtext, vcol, theme.shadow);
-                    let _ = SelectObject(md, old2);
-                    cx += vw;
+                            let cell_left = cx;
+                            let dot = m.st(DOT);
+                            let dcol = theme.state(d.connected, d.current_battery(), low_alert);
+                            // 圆心落在像素中心线（y+0.5）上，圆的上下顶点才是实的
+                            cv.disc(
+                                cx as f32 + dot as f32 / 2.0,
+                                cy as f32 + 0.5,
+                                dot as f32 / 2.0,
+                                dcol,
+                            );
+                            cx += dot + m.st(DOT_GAP);
+
+                            let name_col = if d.connected { theme.fg } else { theme.fg_dim };
+                            let old = SelectObject(md, HGDIOBJ(self.name_font().0));
+                            let (tw, th) = text_size(md, &d.name);
+                            draw_text_soft(md, cx, cy - th / 2, &d.name, name_col, theme.shadow);
+                            let _ = SelectObject(md, old);
+                            cx += tw + m.st(NAME_GAP);
+
+                            let vtext = value_text(d);
+                            let vcol = match d.current_battery() {
+                                None => theme.fg_dim,
+                                Some(v) if v <= low_alert => theme.state_low,
+                                Some(_) => theme.fg,
+                            };
+                            let old2 = SelectObject(md, HGDIOBJ(self.value_font().0));
+                            let (vw, vh) = text_size(md, &vtext);
+                            draw_text_soft(md, cx, cy - vh / 2, &vtext, vcol, theme.shadow);
+                            let _ = SelectObject(md, old2);
+                            cx += vw;
+                            cells.push((cell_left, cx));
+                            cell_addrs.push(d.address.clone());
+                        }
+                    }
                 }
             }
 
-            // "+n"：装不下的设备数（不再是灰色胶囊，只是一行半粗文字）。
-            // 点它弹出完整设备面板。
-            if !devices.is_empty() && layout.overflow > 0 {
-                cx += m.st(dev_gap);
+            // 如果连第一台都放不下，只显示可点击的 +n。
+            if layout.overflow > 0 {
                 let text = format!("+{}", layout.overflow);
                 let old3 = SelectObject(md, HGDIOBJ(self.value_font().0));
                 let (tw, th) = text_size(md, &text);
+                cx = if devices.is_empty() {
+                    ((w - tw) / 2).max(0)
+                } else {
+                    cx + m.st(dev_gap)
+                };
                 draw_text_soft(md, cx, cy - th / 2, &text, theme.fg, theme.shadow);
                 let _ = SelectObject(md, old3);
-                *self.overflow_x.lock().unwrap() = (cx - 2, cx + tw + 3);
+                *self.overflow_x.lock().unwrap() = if devices.is_empty() {
+                    (0, w)
+                } else {
+                    (cx - 2, (cx + tw + 3).min(w))
+                };
             }
             *self.cells.lock().unwrap() = cells;
+            *self.cell_addrs.lock().unwrap() = cell_addrs;
 
             // 重绘**不能**把悬停提示吞掉（数据一刷新就重绘，提示会一闪就没）。
             // 这里按重绘后的热区重新对齐一次：还对得上就刷新文本/位置，
@@ -2115,30 +2555,13 @@ impl App {
             let hover = self.hover_cell.load(Ordering::Relaxed);
             let tip = self.tip_hwnd.load(Ordering::Relaxed);
             if hover >= 0 && tip != 0 && IsWindowVisible(HWND(tip as _)).as_bool() {
-                match devices.get(hover as usize) {
-                    Some(d) => self.show_tip(&d.name, hover as usize),
-                    None => {
-                        self.hide_tip();
-                        self.hover_cell.store(-1, Ordering::Relaxed);
-                    }
-                }
+                self.show_tip_for_hover();
             }
 
-            let _ = BitBlt(
-                hdc,
-                0,
-                0,
-                rc.right,
-                rc.bottom,
-                md,
-                0,
-                0,
-                ROP_CODE(0x00CC0020),
-            );
+            let _ = BitBlt(hdc, 0, 0, w, h, md, 0, 0, ROP_CODE(0x00CC0020));
             let _ = SelectObject(md, oldbmp);
             let _ = DeleteObject(HGDIOBJ(dib.0));
             let _ = DeleteDC(md);
-            let _ = EndPaint(hwnd, &ps);
         }
     }
 
@@ -2173,360 +2596,102 @@ impl App {
         }
     }
 
-    // ================================================= overflow device panel
-    /// Full list shown in the popup panel: everything that passes the
-    /// show/hide + offline filter, including devices cut from the strip.
-    fn panel_devices(&self) -> Vec<Device> {
-        let mut devs = self.visible_devices();
-        // 与 compute_layout 同一收口：溢出面板也显示别名。
-        let cfg = self.settings.lock().unwrap();
-        cfg.apply_display_names(&mut devs);
-        devs
-    }
-
-    fn toggle_panel(&self) {
-        if self.panel_hwnd.load(Ordering::Relaxed) != 0
-            && unsafe { IsWindowVisible(HWND(self.panel_hwnd.load(Ordering::Relaxed) as _)) }
-                .as_bool()
-        {
-            self.hide_panel();
-        } else {
-            self.show_panel();
-        }
-    }
-
-    fn hide_panel(&self) {
-        let h = self.panel_hwnd.load(Ordering::Relaxed);
-        if h != 0 {
-            unsafe {
-                let _ = ShowWindow(HWND(h as _), SW_HIDE);
-            }
-        }
-    }
-
-    fn show_panel(&self) {
-        let hwnd = self.ensure_panel();
-        if hwnd.0.is_null() {
-            return;
-        }
-        self.size_and_paint_panel();
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNA);
-            let _ = SetForegroundWindow(hwnd);
-        }
-    }
-
-    fn ensure_panel(&self) -> HWND {
-        let existing = self.panel_hwnd.load(Ordering::Relaxed);
-        if existing != 0 {
-            return HWND(existing as _);
-        }
-        unsafe {
-            let class_name = w!("BtBatteryBarPanel");
-            let hinst = HINSTANCE(GetModuleHandleW(PCWSTR::null()).unwrap().0);
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: WNDCLASS_STYLES(0),
-                lpfnWndProc: Some(panel_wndproc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hinst,
-                hIcon: HICON::default(),
-                hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
-                hbrBackground: HBRUSH::default(),
-                lpszMenuName: PCWSTR::null(),
-                lpszClassName: class_name,
-                hIconSm: HICON::default(),
-            };
-            // ERROR_CLASS_ALREADY_EXISTS on second call is fine.
-            let _ = RegisterClassExW(&wc);
-            let ex = WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_LAYERED.0);
-            // For a WS_POPUP window this parameter is the *owner*, not the
-            // parent — the panel must stay an independent top-level popup,
-            // never a taskbar/strip child. When the strip itself is an
-            // embedded WS_CHILD it cannot be an owner, so pass none.
-            let owner = if self.embedded.load(Ordering::Relaxed) {
-                HWND::default()
-            } else {
-                self.hwnd()
-            };
-            let hwnd = CreateWindowExW(
-                ex,
-                class_name,
-                w!("BtBatteryBarPanel"),
-                WS_POPUP,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                1,
-                1,
-                owner,
-                HMENU::default(),
-                hinst,
-                None,
-            );
-            match hwnd {
-                Ok(h) => {
-                    self.panel_hwnd.store(h.0 as i64, Ordering::Relaxed);
-                    let _ = SetLayeredWindowAttributes(
-                        h,
-                        COLORREF(theme::CHROMA),
-                        255,
-                        LAYERED_WINDOW_ATTRIBUTES_FLAGS(LWA_COLORKEY.0),
-                    );
-                    h
-                }
-                Err(_) => HWND::default(),
-            }
-        }
-    }
-
-    /// Resize the panel to fit its rows and repaint (also re-anchors it just
-    /// above the strip).
-    fn size_and_paint_panel(&self) {
-        let hwnd = HWND(self.panel_hwnd.load(Ordering::Relaxed) as _);
-        if hwnd.0.is_null() {
-            return;
-        }
-        let devices = self.panel_devices();
-        let (w, h) = self.measure_panel(&devices);
-        unsafe {
-            let mut sr = RECT::default();
-            let _ = GetWindowRect(self.hwnd(), &mut sr);
-            let mut wa = RECT::default();
-            let _ = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut wa as *mut _ as *mut _),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-            let x = (sr.right - w - 2).max(wa.left + 4);
-            let gap = self.metrics().sc(GAP_TRAY);
-            let mut y = sr.top - h - gap;
-            if y < wa.top {
-                y = (sr.bottom + gap).min(wa.bottom - h - 4);
-            }
-            let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
-                x,
-                y,
-                w,
-                h,
-                SET_WINDOW_POS_FLAGS(SWP_NOZORDER.0 | SWP_NOACTIVATE.0),
-            );
-            let _ = InvalidateRect(hwnd, None, false);
-        }
-    }
-
-    fn measure_panel(&self, devices: &[Device]) -> (i32, i32) {
-        unsafe {
-            let m = self.metrics();
-            let dc = GetDC(HWND::default());
-            let mut name_w = m.st(60);
-            let mut val_w = m.st(40);
-            for d in devices {
-                let oldn = SelectObject(dc, HGDIOBJ(self.name_font().0));
-                let (tw, _) = text_size(dc, &d.name);
-                let _ = SelectObject(dc, oldn);
-                let oldp = SelectObject(dc, HGDIOBJ(self.value_font().0));
-                let (pw, _) = text_size(dc, &value_text(d));
-                let _ = SelectObject(dc, oldp);
-                name_w = name_w.max(tw);
-                val_w = val_w.max(pw);
-            }
-            let _ = ReleaseDC(HWND::default(), dc);
-            let rows = devices.len() as i32;
-            let mut h = rows.max(1) * m.st(PANEL_ROW_H) + m.st(PANEL_PAD) * 2;
-            // 面板是独立弹出窗口：设备多时不能高过工作区，否则顶部几行永远看不到。
-            let mut wa = RECT::default();
-            let _ = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut wa as *mut _ as *mut _),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-            if wa.bottom > wa.top {
-                h = h.min((wa.bottom - wa.top) - m.sc(16));
-            }
-            (
-                m.st(MARGIN_X) * 2
-                    + m.st(DOT)
-                    + m.st(DOT_GAP)
-                    + name_w
-                    + m.st(PANEL_GAP_X)
-                    + val_w,
-                h,
-            )
-        }
-    }
-
-    fn paint_panel(&self, hwnd: HWND) {
-        unsafe {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-
-            let w = rc.right.max(1);
-            let h = rc.bottom.max(1);
-            // 32bpp top-down DIB：与条同一套画法（几何用 Canvas 抗锯齿，文字用 GDI）。
-            let md = CreateCompatibleDC(hdc);
-            let bmi = bitmap_info_32bpp(w, h);
-            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let dib = match CreateDIBSection(md, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(b) => b,
-                Err(_) => {
-                    let _ = DeleteDC(md);
-                    let _ = EndPaint(hwnd, &ps);
-                    return;
-                }
-            };
-            let oldbmp = SelectObject(md, HGDIOBJ(dib.0));
-            // 面板是一张不透明卡片：文字与圆点都坐在 CARD 上，抗锯齿边缘混合的
-            // 就是卡片色，所以同样不需要描边（色键因此永远匹配不到任何像素）。
-            let theme = theme::Theme::from_key(theme::CARD);
-            let mut cv = Canvas::new(bits as *mut u8, w, h);
-            cv.clear(theme::CARD);
-            let _ = SetBkMode(md, TRANSPARENT);
-            let _ = SetBkColor(md, COLORREF(theme::CARD));
-
-            let low_alert = self.settings.lock().unwrap().low_battery_alert;
-            let devices = self.panel_devices();
-            let m = self.metrics();
-            for (i, d) in devices.iter().enumerate() {
-                let y = m.st(PANEL_PAD) + i as i32 * m.st(PANEL_ROW_H);
-                let cy = y + m.st(PANEL_ROW_H) / 2;
-                let dot = m.st(DOT);
-                let dcol = theme.state(d.connected, d.battery, low_alert);
-                cv.disc(
-                    m.st(MARGIN_X) as f32 + dot as f32 / 2.0,
-                    cy as f32 + 0.5,
-                    dot as f32 / 2.0,
-                    dcol,
-                );
-
-                let name_col = if d.connected { theme.fg } else { theme.fg_dim };
-                let nx = m.st(MARGIN_X) + dot + m.st(DOT_GAP);
-                let old = SelectObject(md, HGDIOBJ(self.name_font().0));
-                let (_, th) = text_size(md, &d.name);
-                draw_text(md, nx, cy - th / 2, &d.name, name_col);
-                let _ = SelectObject(md, old);
-
-                // 电量不再装在色块里：右对齐的半粗数字，只有异常才上色。
-                let ptext = value_text(d);
-                let pcol = match d.battery {
-                    None => theme.fg_dim,
-                    Some(v) if v <= low_alert => theme.state_low,
-                    Some(_) => theme.fg,
-                };
-                let old2 = SelectObject(md, HGDIOBJ(self.value_font().0));
-                let (pw, ph) = text_size(md, &ptext);
-                let px = w - m.st(MARGIN_X) - pw;
-                draw_text(md, px, cy - ph / 2, &ptext, pcol);
-                let _ = SelectObject(md, old2);
-            }
-
-            let _ = BitBlt(
-                hdc,
-                0,
-                0,
-                rc.right,
-                rc.bottom,
-                md,
-                0,
-                0,
-                ROP_CODE(0x00CC0020),
-            );
-            let _ = SelectObject(md, oldbmp);
-            let _ = DeleteObject(HGDIOBJ(dib.0));
-            let _ = DeleteDC(md);
-            let _ = EndPaint(hwnd, &ps);
-        }
-    }
-
-    unsafe fn handle_panel_message(
-        &self,
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        match msg {
-            WM_PAINT => {
-                self.paint_panel(hwnd);
-                LRESULT(0)
-            }
-            WM_ERASEBKGND => LRESULT(1),
-            // 面板拿得到前台（show_panel 里有 SetForegroundWindow），所以 Esc 能到。
-            WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
-                self.hide_panel();
-                LRESULT(0)
-            }
-            // 点某一行 = 隐藏那台设备（以前这个面板只能看，点哪儿都只是关掉）。
-            WM_LBUTTONUP => {
-                let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                // 一次性取行列表：分成"取索引"和"按索引取设备"两步的话，
-                // 中间若有轮询刷新，就可能隐藏到另一台设备。
-                let m = self.metrics();
-                let rows = self.panel_devices();
-                let hit = row_index_at(y, m.st(PANEL_PAD), m.st(PANEL_ROW_H), rows.len());
-                let addr = hit.and_then(|i| rows.get(i)).map(|d| d.address.clone());
-                self.hide_panel();
-                if let Some(addr) = addr {
-                    self.hide_device(&addr);
-                }
-                LRESULT(0)
-            }
-            WM_RBUTTONUP | WM_KILLFOCUS => {
-                self.hide_panel();
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                self.panel_hwnd.store(0, Ordering::Relaxed);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
-    }
-
-    // ============================================ hover tooltip (glyph style)
-    /// 形态=图标 时设备名不在条上，靠悬停提示补上。这里只记录鼠标压在哪个热区：
-    /// 目标变了才收提示、重开计时（400ms），鼠标连续扫过多个设备不会连闪。
-    fn on_strip_hover(&self, x: i32, _y: i32) {
-        let hit = {
-            let cells = self.cells.lock().unwrap();
-            cells
-                .iter()
-                .position(|(l, r)| x >= *l && x < *r)
-                .map(|i| i as i32)
-                .unwrap_or(-1)
+    // SPI_GETWORKAREA is always the primary screen. Anchor both popups to
+    // the strip's monitor, including displays left of the primary origin.
+    fn popup_area(&self) -> Option<RECT> {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
         };
-        if self.hover_cell.swap(hit, Ordering::Relaxed) == hit {
-            return;
+        unsafe {
+            let monitor = MonitorFromWindow(self.hwnd(), MONITOR_DEFAULTTONEAREST);
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return None;
+            }
+        }
+        let mut area = info.rcWork;
+        let pad = self.metrics().sc(4);
+        area.left += pad;
+        area.top += pad;
+        area.right -= pad;
+        area.bottom -= pad;
+        (area.right > area.left && area.bottom > area.top).then_some(area)
+    }
+
+    fn cancel_hover(&self) {
+        self.hover_cell.store(-1, Ordering::Relaxed);
+        let hwnd = self.hwnd();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(hwnd, TIP_TIMER);
+            }
         }
         self.hide_tip();
-        unsafe {
+    }
+
+    fn on_strip_hover(&self, x: i32) {
+        let hit = self.device_index_at(x).map_or(-1, |i| i as i32);
+        if self.hover_cell.load(Ordering::Relaxed) == hit {
+            return;
+        }
+        self.cancel_hover();
+        if hit >= 0 {
             let hwnd = self.hwnd();
-            let _ = KillTimer(hwnd, TIP_TIMER);
-            if hit >= 0 {
-                let _ = SetTimer(hwnd, TIP_TIMER, TIP_DELAY_MS, None);
+            let mut tracking = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                ..Default::default()
+            };
+            unsafe {
+                if TrackMouseEvent(&mut tracking).is_ok() {
+                    self.hover_cell.store(hit, Ordering::Relaxed);
+                    let _ = SetTimer(hwnd, TIP_TIMER, TIP_DELAY_MS, None);
+                }
             }
         }
     }
 
-    /// TIP_TIMER 到点：显示当前悬停设备的名字。
+    /// 数据更新可能导致窗口平移或热区变化，显示前重新核对鼠标位置。
     fn show_tip_for_hover(&self) {
         let idx = self.hover_cell.load(Ordering::Relaxed);
         if idx < 0 {
             return;
         }
-        let name = self
-            .cached_layout()
-            .devices
-            .get(idx as usize)
-            .map(|d| d.name.clone());
-        if let Some(name) = name {
-            self.show_tip(&name, idx as usize);
+        let mut pt = POINT::default();
+        let mut strip = RECT::default();
+        let inside = unsafe {
+            GetCursorPos(&mut pt).is_ok()
+                && GetWindowRect(self.hwnd(), &mut strip).is_ok()
+                && IsWindowVisible(self.hwnd()).as_bool()
+        };
+        let over_cell = inside
+            && (strip.top..strip.bottom).contains(&pt.y)
+            && self.device_index_at(pt.x - strip.left) == Some(idx as usize);
+        let painted_addr = if over_cell {
+            self.painted_address_at(pt.x - strip.left)
+        } else {
+            None
+        };
+        let device = painted_addr.and_then(|addr| {
+            self.cached_layout()
+                .devices
+                .iter()
+                .find(|d| d.address == addr)
+                .cloned()
+        });
+        if let Some(device) = device {
+            // 只有离线设备的悬停才附加历史（“上次 65% · 5 分钟前”）；
+            // 历史只读，不回写 Device.battery / 低电量 / 托盘实时值。
+            let last = if device.connected {
+                None
+            } else {
+                self.settings.lock().unwrap().last_battery(&device.address)
+            };
+            let text = panel::hover_with_history(&device, last, panel::now_unix());
+            self.show_tip(&text, idx as usize);
+        } else {
+            self.cancel_hover();
         }
     }
 
@@ -2554,34 +2719,18 @@ impl App {
             let _ = ReleaseDC(HWND::default(), dc);
             sz
         };
-        let w = tw + m.st(20);
-        let h = th + m.st(14);
+        let Some(wa) = self.popup_area() else {
+            self.cancel_hover();
+            return;
+        };
+        let w = (tw + m.st(20)).min(wa.right - wa.left);
+        let h = (th + m.st(14)).min(wa.bottom - wa.top);
         unsafe {
-            let mut pt = POINT {
-                x: cell_x,
-                y: 0,
-            };
+            let mut pt = POINT { x: cell_x, y: 0 };
             let _ = ClientToScreen(self.hwnd(), &mut pt);
             let mut strip = RECT::default();
             let _ = GetWindowRect(self.hwnd(), &mut strip);
-            let mut wa = RECT::default();
-            let _ = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut wa as *mut _ as *mut _),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-            let mut y = strip.top - h - m.st(6);
-            if y < wa.top {
-                y = (strip.bottom + m.st(6)).max(wa.top).min(wa.bottom - h - 4);
-            }
-            let mut x = pt.x - m.st(4);
-            if x + w > wa.right {
-                x = wa.right - w - 4;
-            }
-            if x < wa.left {
-                x = wa.left + 4;
-            }
+            let (x, y) = popup_position(wa, strip, pt.x - m.st(4), w, h, m.st(6));
             *self.tip_text.lock().unwrap() = text.to_string();
             let _ = SetWindowPos(
                 tip,
@@ -2754,7 +2903,7 @@ impl App {
             }
         };
         let Some(text) = next else { return };
-        self.show_balloon("蓝牙设备电量低", &text, true);
+        self.show_balloon(low_battery_title(), &text, true);
         if !self.pending_alerts.lock().unwrap().is_empty() {
             let hwnd = self.hwnd();
             if !hwnd.0.is_null() {
@@ -2836,7 +2985,7 @@ impl App {
             TRAY_MSG => {
                 let code = (lparam.0 & 0xFFFF) as u32;
                 match code {
-                    0x0203 => {} // WM_LBUTTONDBLCLK
+                    0x0203 => {}                           // WM_LBUTTONDBLCLK
                     0x0201 => self.on_command(MID_TOGGLE), // WM_LBUTTONDOWN
                     0x0205 => self.show_menu(),            // WM_RBUTTONUP
                     // 键盘激活托盘图标（Win+B 聚焦后回车/空格/菜单键）。
@@ -2844,12 +2993,13 @@ impl App {
                     // 注意只接 NIN_KEYSELECT(0x0401)：NIN_SELECT(0x0400) 鼠标单击
                     // 也会发，接上就会和上面的 0x0201 一起"切换显隐 + 弹菜单"。
                     0x0401 => self.show_menu(),
-                    0x007B => self.show_menu(),          // WM_CONTEXTMENU
+                    0x007B => self.show_menu(), // WM_CONTEXTMENU
                     _ => {}
                 }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                self.cancel_hover();
                 let x = (lparam.0 & 0xFFFF) as u16 as i32;
                 let (lo, hi) = *self.overflow_x.lock().unwrap();
                 if hi > lo && x >= lo && x < hi {
@@ -2861,26 +3011,29 @@ impl App {
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
-                self.hide_tip();
-                // 点在某一台设备上 → 直接给这台设备开小菜单（隐藏/改名/阈值），
-                // 不必再钻进「设备」子菜单数第几项。点在空白处仍是全局菜单。
+                self.cancel_hover();
+                // 点在某一台设备上 → 直接给这台设备开小菜单（隐藏/改名/固定/排序/阈值），
+                // 用上一帧实际绘制出来的地址（不是 layout 下标）；点在空白处仍是全局菜单。
                 let x = (lparam.0 & 0xFFFF) as u16 as i32;
-                match self.device_index_at(x) {
-                    Some(idx) => self.show_device_menu(idx),
+                match self.painted_address_at(x) {
+                    Some(addr) => self.show_device_menu_for_addr(&addr, None),
                     None => self.show_menu(),
                 }
                 LRESULT(0)
             }
             // 菜单键 / Shift+F10：条自己从不抢焦点，但悬停/点击后仍可能收到。
             WM_CONTEXTMENU => {
-                self.hide_tip();
+                self.cancel_hover();
                 self.show_menu();
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                self.on_strip_hover(x, y);
+                self.on_strip_hover(x);
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                self.cancel_hover();
                 LRESULT(0)
             }
             WM_COMMAND => {
@@ -2909,7 +3062,7 @@ impl App {
                 // 子窗口会在重建路径里补上托盘图标，但**降级浮动模式**下条是顶层窗口，
                 // 不会随任务栏销毁，也就不会走重建 —— 这里无条件重加一次托盘图标，
                 // 否则图标会被 Explorer 清掉后永久消失（update_tray 的 NIM_MODIFY 静默失败）。
-                // NIM_ADD 同 uID 是幂等的，重复添加只是覆盖。
+                // update_tray 优先更新已有条目，Explorer 丢失条目时再重新注册。
                 self.add_tray_icon();
                 self.heal_embedding();
                 self.layout_and_resize();
@@ -2943,18 +3096,12 @@ impl App {
                         let nid = self.notify_data_for(hwnd, HICON::default(), "");
                         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                     }
-                    let slot = *self.tray_icon.lock().unwrap();
-                    if slot != 0 {
-                        unsafe {
-                            let _ = DeleteObject(HGDIOBJ(slot as *mut core::ffi::c_void));
-                        }
-                    }
-                    *self.tray_icon.lock().unwrap() = 0;
+                    self.replace_tray_icon(None);
                     *self.overflow_x.lock().unwrap() = (0, 0);
                     // The overflow panel is an independent topmost popup:
                     // destroy it or it lingers on screen forever.
                     self.destroy_panel();
-        self.destroy_tip();
+                    self.destroy_tip();
                     self.hwnd.store(0, Ordering::Relaxed);
                     // Raw-input sink (helper), poll thread and HID watcher
                     // are all independent of this window — keep them running.
@@ -3024,6 +3171,9 @@ impl App {
                     if !strip.0.is_null() && self.refresh_dpi(strip) {
                         crate::dblog::log("dpi changed -> recreate fonts + relayout");
                         self.recreate_fonts();
+                    }
+                    if msg == self.wm_taskbar_created.load(Ordering::Relaxed) {
+                        self.update_tray();
                     }
                     crate::dblog::log("taskbar: broadcast via helper -> heal + relayout");
                     self.heal_embedding();
@@ -3136,21 +3286,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         if app.raw_hwnd.load(Ordering::Relaxed) == hwnd.0 as i64 {
             return app.handle_helper_message(hwnd, msg, wparam, lparam);
         }
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
-}
-
-/// Popup panel procedure: click anywhere / lose focus -> close.
-unsafe extern "system" fn panel_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if let Some(app) = APP.get()
-        && app.panel_hwnd.load(Ordering::Relaxed) == hwnd.0 as i64
-    {
-        return app.handle_panel_message(hwnd, msg, wparam, lparam);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -3303,6 +3438,58 @@ fn raw_input_device_path(lparam: LPARAM) -> String {
 
 // ---------------------------------------------------------------------------
 // Pure policy tests — embedding / destroy decisions without any real window.
+/// Both dimensions are capped to the work area by the caller.
+fn popup_position(area: RECT, strip: RECT, x: i32, w: i32, h: i32, gap: i32) -> (i32, i32) {
+    let above = strip.top - gap - h;
+    let y = if above < area.top {
+        strip.bottom + gap
+    } else {
+        above
+    };
+    (
+        x.clamp(area.left, area.right - w),
+        y.clamp(area.top, area.bottom - h),
+    )
+}
+
+fn fit_name(name: &str, width: i32, measure: impl Fn(&str) -> i32) -> String {
+    if measure(name) <= width {
+        return name.to_string();
+    }
+    if measure("…") > width {
+        return String::new();
+    }
+    let mut result = String::from("…");
+    for c in name.chars() {
+        let prev = result.len() - '…'.len_utf8();
+        result.insert(prev, c);
+        if measure(&result) > width {
+            result.remove(prev);
+            break;
+        }
+    }
+    result
+}
+
+/// Fit the complete strip first. On overflow, remove trailing cells until the
+/// actual +n label fits, including a gap only when there is a preceding cell.
+fn fit_strip(widths: &[i32], budget: i32, gap: i32, label: impl Fn(usize) -> i32) -> (usize, i32) {
+    let mut count = widths.len();
+    let mut width = widths.iter().sum::<i32>() + count.saturating_sub(1) as i32 * gap;
+    if width <= budget || count == 0 {
+        return (count, width);
+    }
+    loop {
+        count -= 1;
+        width -= widths[count];
+        let total = width + label(widths.len() - count);
+        if count == 0 || total <= budget {
+            return (count, total);
+        }
+        width -= gap;
+    }
+}
+
 /// 客户区 x 落在第几个热区里（热区是 [left, right) 半开区间）。
 /// `count` 是当前设备数：热区可能比设备多一条（旧的 "+n"），越界一律不认。
 fn cell_index_at(cells: &[(i32, i32)], count: usize, x: i32) -> Option<usize> {
@@ -3322,13 +3509,223 @@ fn row_index_at(y: i32, pad: i32, row_h: i32, rows: usize) -> Option<usize> {
     (idx < rows).then_some(idx)
 }
 
+// ---------------------------------------------------------------------------
+// 用户可见文案：格式化部分单独抽出来，便于用 with_lang 做中英测试。
+
+/// 条上的空状态文案。
+fn empty_strip_text() -> &'static str {
+    tr("暂无设备", "No devices")
+}
+
+/// 条宽 = 内容宽 + 左右边距，至少保留最小宽度，并夹在任务栏宽度预算内。
+fn strip_width_for_content(content_w: i32, margin_x: i32, min_w: i32, max_w: i32) -> i32 {
+    (content_w + margin_x * 2).max(min_w).min(max_w)
+}
+
+/// 菜单里设备数超过上限的提示行。
+fn menu_more_devices_text(n: usize) -> String {
+    if is_zh() {
+        format!("还有 {n} 台…")
+    } else {
+        format!("+{n} more…")
+    }
+}
+
+/// 重命名子菜单里带别名的条目：`别名（原名）` / `alias (original)`。
+fn rename_menu_label(alias: &str, original: &str) -> String {
+    if is_zh() {
+        format!("{alias}（{original}）")
+    } else {
+        format!("{alias} ({original})")
+    }
+}
+
+/// 单设备右键菜单里的隐藏项。
+fn hide_device_menu_text(shown_name: &str) -> String {
+    if is_zh() {
+        format!("隐藏「{shown_name}」")
+    } else {
+        format!("Hide \"{shown_name}\"")
+    }
+}
+
+/// 低电量托盘气泡标题（同时覆盖 BLE 与 HID 设备，不再写死蓝牙）。
+fn low_battery_title() -> &'static str {
+    tr("设备电量低", "Low device battery")
+}
+
+/// 低电量托盘气泡正文：设备原名 + 百分比；英文用半角冒号。
+fn low_battery_body(name: &str, battery: u8) -> String {
+    if is_zh() {
+        format!("{name}：{battery}%")
+    } else {
+        format!("{name}: {battery}%")
+    }
+}
+
 #[cfg(test)]
 mod policy_tests {
     use super::{
-        FONT_PRESETS, StripVisibility, cell_index_at, row_index_at,
+        FONT_PRESETS, StripStyle, StripVisibility, cell_index_at, row_index_at,
         should_schedule_rebuild_after_destroy, strip_visibility,
     };
-    use crate::settings::{MAX_TEXT_PCT, MIN_TEXT_PCT};
+    use crate::settings::{MAX_TEXT_PCT, MIN_TEXT_PCT, Settings};
+
+    #[test]
+    fn hidden_win32_strip_paints_clickable_cells_and_clears_stale_hits() {
+        use super::*;
+        use crate::settings::{STYLE_DEVICES, STYLE_GLYPH, STYLE_TEXT};
+        let app = App::with_settings(Settings::default());
+        app.enable_demo_data();
+        // A hidden stock control supplies a real paint DC without touching
+        // Explorer, the user's settings, or a running BtBatteryBar instance.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                720,
+                72,
+                HWND::default(),
+                HMENU::default(),
+                HINSTANCE::default(),
+                None,
+            )
+            .unwrap()
+        };
+        app.hwnd.store(hwnd.0 as i64, Ordering::Relaxed);
+        let paint = |devices: Vec<Device>, overflow| {
+            *app.layout.lock().unwrap() = StripLayout {
+                devices,
+                overflow,
+                width: 720,
+            };
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            app.paint();
+        };
+        for dpi in [96, 144, 192] {
+            app.dpi.store(dpi, Ordering::Relaxed);
+            app.recreate_fonts();
+            for style in [STYLE_TEXT, STYLE_GLYPH, STYLE_DEVICES] {
+                app.settings.lock().unwrap().strip_style = style.into();
+                let mut devices = app.live_devices();
+                devices.truncate(2);
+                let want_addrs: Vec<String> = devices.iter().map(|d| d.address.clone()).collect();
+                paint(devices, 0);
+                let cells = app.cells.lock().unwrap().clone();
+                assert_eq!(cells.len(), 2);
+                assert_eq!(*app.cell_addrs.lock().unwrap(), want_addrs);
+                for (i, (left, right)) in cells.into_iter().enumerate() {
+                    assert!(left < right && right <= 720);
+                    assert_eq!(app.device_index_at(left), Some(i));
+                    assert_eq!(app.device_index_at(right), None);
+                    assert_eq!(
+                        app.painted_address_at(left).as_deref(),
+                        Some(want_addrs[i].as_str())
+                    );
+                }
+                paint(Vec::new(), 4);
+                assert!(app.cells.lock().unwrap().is_empty());
+                assert!(app.cell_addrs.lock().unwrap().is_empty());
+                assert_eq!(*app.overflow_x.lock().unwrap(), (0, 720));
+                paint(Vec::new(), 0);
+                assert_eq!(*app.overflow_x.lock().unwrap(), (0, 0));
+            }
+        }
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(app.name_font().0));
+            let _ = DeleteObject(HGDIOBJ(app.value_font().0));
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn burst_refresh_queues_one_follow_up_without_blocking() {
+        let app = super::App::with_settings(super::Settings::default());
+        let (tx, rx) = super::sync_channel(1);
+        *app.refresh_tx.lock().unwrap() = Some(tx);
+        for _ in 0..100 {
+            app.request_refresh();
+        }
+        assert_eq!(rx.try_iter().count(), 1);
+        app.request_refresh();
+        assert_eq!(rx.try_iter().count(), 1);
+        drop(rx);
+        app.request_refresh();
+    }
+
+    #[test]
+    fn late_le_notification_cannot_patch_a_classic_device() {
+        let app = super::App::with_settings(super::Settings::default());
+        app.bt_devs.lock().unwrap().push(super::Device {
+            name: "耳机".into(),
+            address: "A".into(),
+            is_le: false,
+            connected: true,
+            battery: Some(64),
+            status: "ok",
+            kind: "Headset",
+        });
+        app.apply_notify_battery("A", 1);
+        assert_eq!(app.bt_devs.lock().unwrap()[0].battery, Some(64));
+        assert!(app.pending_alerts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn popups_stay_inside_negative_origin_monitor_for_top_and_bottom_bars() {
+        use super::{RECT, popup_position};
+        let area = RECT {
+            left: -1920,
+            top: 40,
+            right: -4,
+            bottom: 1040,
+        };
+        let top = RECT {
+            left: -1920,
+            top: 0,
+            right: -1780,
+            bottom: 40,
+        };
+        let bottom = RECT {
+            left: -160,
+            top: 1040,
+            right: 0,
+            bottom: 1080,
+        };
+        assert_eq!(popup_position(area, top, -1950, 300, 70, 6), (-1920, 46));
+        assert_eq!(popup_position(area, bottom, -160, 300, 70, 6), (-304, 964));
+        assert_eq!(
+            popup_position(area, bottom, -160, 1916, 1000, 6),
+            (-1920, 40)
+        );
+    }
+
+    #[test]
+    fn panel_names_leave_space_for_status_and_keep_unicode_scalars() {
+        let measure = |s: &str| s.encode_utf16().count() as i32;
+        assert_eq!(super::fit_name("🎧耳机", 4, measure), "🎧耳机");
+        assert_eq!(super::fit_name("🎧耳机", 3, measure), "🎧…");
+        assert_eq!(super::fit_name("🎧耳机", 0, measure), "");
+    }
+
+    #[test]
+    fn strip_fits_exactly_or_keeps_a_reachable_overflow_label() {
+        use super::fit_strip;
+        assert_eq!(fit_strip(&[], 80, 10, |_| 15), (0, 0));
+        assert_eq!(fit_strip(&[45, 20], 75, 10, |_| 15), (2, 75));
+        assert_eq!(fit_strip(&[45, 20], 70, 10, |_| 15), (1, 70));
+        assert_eq!(fit_strip(&[45, 20], 69, 10, |_| 15), (0, 15));
+        assert_eq!(fit_strip(&[900], 36, 10, |_| 15), (0, 15));
+        assert_eq!(
+            fit_strip(&[20; 11], 52, 10, |n| if n >= 10 { 22 } else { 15 }),
+            (1, 52)
+        );
+    }
 
     /// A user-hidden strip must never be asked to show — not by embedding,
     /// not by healing, not after an Explorer rebuild.
@@ -3361,6 +3758,161 @@ mod policy_tests {
         assert!(!should_schedule_rebuild_after_destroy(true, true));
         assert!(!should_schedule_rebuild_after_destroy(true, false));
         assert!(!should_schedule_rebuild_after_destroy(false, false));
+    }
+
+    #[test]
+    fn strip_style_maps_all_three_modes_and_defaults_to_text() {
+        let mut cfg = Settings::default();
+        assert_eq!(StripStyle::from_settings(&cfg), StripStyle::Text);
+        cfg.strip_style = crate::settings::STYLE_GLYPH.into();
+        assert_eq!(StripStyle::from_settings(&cfg), StripStyle::Glyph);
+        cfg.strip_style = crate::settings::STYLE_DEVICES.into();
+        assert_eq!(StripStyle::from_settings(&cfg), StripStyle::Devices);
+        cfg.strip_style = "unknown".into();
+        assert_eq!(StripStyle::from_settings(&cfg), StripStyle::Text);
+    }
+
+    /// 右键必须按“上一帧实际绘制出来的地址”定位：即使 layout 已经换了新的
+    /// 设备顺序、但还没重绘，旧热区也不能命中新 layout 下标对应的另一台设备。
+    #[test]
+    fn right_click_uses_painted_address_even_before_repaint() {
+        use super::*;
+        let app = App::with_settings(Settings::default());
+        app.enable_demo_data();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                720,
+                72,
+                HWND::default(),
+                HMENU::default(),
+                HINSTANCE::default(),
+                None,
+            )
+            .unwrap()
+        };
+        app.hwnd.store(hwnd.0 as i64, Ordering::Relaxed);
+        app.recreate_fonts();
+        let mut devices = app.live_devices();
+        devices.truncate(2);
+        let painted = devices.clone();
+        *app.layout.lock().unwrap() = StripLayout {
+            devices,
+            overflow: 0,
+            width: 720,
+        };
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        app.paint();
+        let left = app.cells.lock().unwrap()[0].0;
+        assert_eq!(
+            app.painted_address_at(left).as_deref(),
+            Some(painted[0].address.as_str())
+        );
+        // 数据刷新换了顺序但还没重绘：热区仍指向当时画出来的那台
+        let mut reversed = painted.clone();
+        reversed.reverse();
+        *app.layout.lock().unwrap() = StripLayout {
+            devices: reversed,
+            overflow: 0,
+            width: 720,
+        };
+        assert_eq!(
+            app.painted_address_at(left).as_deref(),
+            Some(painted[0].address.as_str())
+        );
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(app.name_font().0));
+            let _ = DeleteObject(HGDIOBJ(app.value_font().0));
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    /// 固定 / 上移下移 / 重置排序命令接入 App：改 settings、重排 visible_devices，
+    /// 且测试期不写盘、不创建真实窗口。
+    #[test]
+    fn pin_move_reset_commands_reorder_visible_devices_without_touching_disk() {
+        use super::*;
+        let app = App::with_settings(Settings::default());
+        app.silence_persistence_for_tests();
+        app.enable_demo_data();
+        app.recreate_fonts();
+        app.strip_visible.store(false, Ordering::Relaxed);
+
+        let before: Vec<String> = app
+            .visible_devices()
+            .iter()
+            .map(|d| d.address.clone())
+            .collect();
+        assert_eq!(before.len(), 4);
+        let target = before[2].clone();
+
+        *app.device_menu_target.lock().unwrap() = Some((target.clone(), "original".into()));
+        app.on_command(super::MID_DEV_ACT_PIN);
+        let after_pin: Vec<String> = app
+            .visible_devices()
+            .iter()
+            .map(|d| d.address.clone())
+            .collect();
+        assert_eq!(after_pin[0], target, "固定的设备必须排到最前");
+        assert!(app.settings.lock().unwrap().is_pinned(&target));
+
+        // 再固定一台：固定组内自然顺序排序；随后对它下移，验证同组移动接入。
+        let second = after_pin[1].clone();
+        *app.device_menu_target.lock().unwrap() = Some((second.clone(), "original".into()));
+        app.on_command(super::MID_DEV_ACT_PIN);
+        let after_second: Vec<String> = app
+            .visible_devices()
+            .iter()
+            .map(|d| d.address.clone())
+            .collect();
+        let pos_before = after_second.iter().position(|a| *a == second).unwrap();
+        assert!(pos_before <= 1);
+        *app.device_menu_target.lock().unwrap() = Some((second.clone(), "original".into()));
+        app.on_command(super::MID_DEV_ACT_MOVE_DOWN);
+        let after_move: Vec<String> = app
+            .visible_devices()
+            .iter()
+            .map(|d| d.address.clone())
+            .collect();
+        let pos_after = after_move.iter().position(|a| *a == second).unwrap();
+        assert!(
+            pos_after > pos_before,
+            "下移后位置必须变大: {after_second:?} -> {after_move:?}"
+        );
+        assert!(
+            after_move
+                .iter()
+                .take(2)
+                .all(|a| app.settings.lock().unwrap().is_pinned(a))
+        );
+
+        app.on_command(super::MID_RESET_ORDER);
+        {
+            let cfg = app.settings.lock().unwrap();
+            assert!(cfg.pinned_addresses.is_empty(), "重置排序要清空固定");
+            assert!(cfg.device_order.is_empty(), "重置排序要清空手动顺序");
+        }
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(app.name_font().0));
+            let _ = DeleteObject(HGDIOBJ(app.value_font().0));
+        }
+    }
+
+    #[test]
+    fn menu_open_guard_sets_and_resets_the_flag() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        {
+            let _guard = super::MenuOpenGuard::new(&flag);
+            assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+        }
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
     }
 
     /// 菜单字号档位：id 唯一、百分比在允许范围内、且必有一个等于默认档。
@@ -3415,5 +3967,142 @@ mod policy_tests {
         // 退化输入
         assert_eq!(row_index_at(20, 10, 0, 3), None);
         assert_eq!(row_index_at(20, 10, 26, 0), None);
+    }
+
+    #[test]
+    fn localized_menu_and_low_battery_texts_follow_language() {
+        use super::*;
+        crate::i18n::with_lang(true, || {
+            assert_eq!(empty_strip_text(), "暂无设备");
+            assert_eq!(menu_more_devices_text(3), "还有 3 台…");
+            assert_eq!(
+                rename_menu_label("书房", "Keychron K3"),
+                "书房（Keychron K3）"
+            );
+            assert_eq!(hide_device_menu_text("耳机"), "隐藏「耳机」");
+            assert_eq!(low_battery_title(), "设备电量低");
+            assert_eq!(low_battery_body("耳机", 15), "耳机：15%");
+        });
+        crate::i18n::with_lang(false, || {
+            assert_eq!(empty_strip_text(), "No devices");
+            assert_eq!(menu_more_devices_text(3), "+3 more…");
+            assert_eq!(
+                rename_menu_label("Study", "Keychron K3"),
+                "Study (Keychron K3)"
+            );
+            assert_eq!(hide_device_menu_text("耳机"), "Hide \"耳机\"");
+            assert_eq!(low_battery_title(), "Low device battery");
+            // 设备原名不翻译，只换分隔符
+            assert_eq!(low_battery_body("耳机", 15), "耳机: 15%");
+        });
+    }
+
+    #[test]
+    fn strip_width_fits_localized_empty_text_without_clipping() {
+        use super::*;
+        let app = App::with_settings(Settings::default());
+        for zh in [true, false] {
+            crate::i18n::with_lang(zh, || {
+                for dpi in [96, 144, 192] {
+                    app.dpi.store(dpi, Ordering::Relaxed);
+                    app.recreate_fonts();
+                    let layout = app.compute_layout();
+                    assert!(layout.devices.is_empty());
+                    assert_eq!(layout.overflow, 0);
+                    let m = app.metrics();
+                    let margin = m.st(MARGIN_X);
+                    let text_w = unsafe {
+                        let dc = GetDC(HWND::default());
+                        let old = SelectObject(dc, HGDIOBJ(app.name_font().0));
+                        let (tw, _) = text_size(dc, empty_strip_text());
+                        let _ = SelectObject(dc, old);
+                        let _ = ReleaseDC(HWND::default(), dc);
+                        tw
+                    };
+                    assert!(
+                        layout.width >= text_w + margin * 2,
+                        "zh={zh} dpi={dpi} width={} text={text_w} margin={margin}",
+                        layout.width
+                    );
+                    assert!(layout.width >= m.st(80));
+                }
+            });
+        }
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(app.name_font().0));
+            let _ = DeleteObject(HGDIOBJ(app.value_font().0));
+        }
+    }
+
+    #[test]
+    fn strip_width_respects_minimum_and_budget() {
+        use super::strip_width_for_content;
+        assert_eq!(strip_width_for_content(10, 6, 80, 200), 80);
+        assert_eq!(strip_width_for_content(100, 6, 80, 200), 112);
+        assert_eq!(strip_width_for_content(500, 6, 80, 200), 200);
+    }
+
+    #[test]
+    fn low_battery_alerts_cover_bt_and_hid_and_follow_language() {
+        use super::*;
+        let app = App::with_settings(Settings::default());
+        let devices = vec![
+            Device {
+                name: "耳机".into(),
+                address: "bt:headset".into(),
+                is_le: true,
+                connected: true,
+                battery: Some(10),
+                status: "ok",
+                kind: "Headset",
+            },
+            Device {
+                name: "MX Master".into(),
+                address: "hid:mouse".into(),
+                is_le: false,
+                connected: true,
+                battery: Some(15),
+                status: "ok",
+                kind: "Mouse",
+            },
+        ];
+        crate::i18n::with_lang(true, || {
+            app.pending_alerts.lock().unwrap().clear();
+            app.last_low.lock().unwrap().clear();
+            app.queue_low_alerts(&devices);
+            assert_eq!(
+                *app.pending_alerts.lock().unwrap(),
+                vec!["耳机：10%".to_string(), "MX Master：15%".to_string()]
+            );
+        });
+        crate::i18n::with_lang(false, || {
+            app.pending_alerts.lock().unwrap().clear();
+            app.last_low.lock().unwrap().clear();
+            app.queue_low_alerts(&devices);
+            assert_eq!(
+                *app.pending_alerts.lock().unwrap(),
+                vec!["耳机: 10%".to_string(), "MX Master: 15%".to_string()]
+            );
+        });
+    }
+
+    #[test]
+    fn demo_xbox_name_is_localized_but_real_device_names_are_not() {
+        use super::*;
+        let app = App::with_settings(Settings::default());
+        crate::i18n::with_lang(true, || {
+            app.enable_demo_data();
+            let names: Vec<String> = app.live_devices().into_iter().map(|d| d.name).collect();
+            assert_eq!(names[3], "Xbox 手柄");
+            assert_eq!(names[0], "Keychron K3 Pro");
+        });
+        crate::i18n::with_lang(false, || {
+            app.enable_demo_data();
+            let names: Vec<String> = app.live_devices().into_iter().map(|d| d.name).collect();
+            assert_eq!(names[3], "Xbox Controller");
+            assert_eq!(names[0], "Keychron K3 Pro");
+            assert_eq!(names[1], "Logitech MX Master 3S");
+            assert_eq!(names[2], "EDIFIER W820NB");
+        });
     }
 }

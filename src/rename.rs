@@ -12,26 +12,26 @@
 // 代价是**新增**的 unsafe 操作不会在 review 里高亮，因此新代码请优先写成
 // 安全函数 + 内部最小 `unsafe {}`（`draw.rs` / `winsys.rs` 就是这种写法）。
 
-use windows::Win32::Foundation::{COLORREF, BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DEFAULT_GUI_FONT, DeleteObject, FillRect, GetStockObject, HBRUSH, HDC,
-    HGDIOBJ,
+    CreateSolidBrush, DEFAULT_GUI_FONT, DeleteObject, FillRect, GetDC, GetStockObject, HBRUSH, HDC,
+    HGDIOBJ, ReleaseDC, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, DM_GETDEFID, ES_AUTOHSCROLL, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, HICON, HMENU,
-    IDC_ARROW, IDCANCEL, IDOK, IsDialogMessageW, IsWindow, LoadCursorW, MSG, MoveWindow,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, SPI_GETWORKAREA, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, TranslateMessage, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_QUIT, WM_SETFONT, WM_SIZE,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WNDCLASSEXW, WNDCLASS_STYLES, WINDOW_EX_STYLE, WINDOW_STYLE,
+    BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CreateWindowExW, DM_GETDEFID,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect,
+    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, IDC_ARROW,
+    IDCANCEL, IDOK, IsDialogMessageW, IsWindow, LoadCursorW, MSG, MoveWindow, PostQuitMessage,
+    RegisterClassExW, SPI_GETWORKAREA, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_QUIT, WM_SETFONT, WM_SIZE,
+    WNDCLASS_STYLES, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -50,9 +50,8 @@ const EDIT_H: i32 = 24;
 const BTN_H: i32 = 26;
 const BTN_W: i32 = 76;
 const BTN_W_WIDE: i32 = 96; // 恢复默认
+const BTN_PAD_X: i32 = 16; // 按钮文字左右内边距（各 8px）
 const BTN_GAP: i32 = 8;
-/// 标签里系统原名最多显示的字符数（超出加省略号）。
-const MAX_ORIG_CHARS: usize = 60;
 
 /// 对话框结果。
 #[derive(Debug)]
@@ -75,6 +74,10 @@ struct State {
     ok_btn: HWND,
     cancel_btn: HWND,
     reset_btn: HWND,
+    /// 三个按钮的实际像素宽度（按文案实测宽度在基准值上扩展）。
+    btn_ok_w: i32,
+    btn_cancel_w: i32,
+    btn_reset_w: i32,
     result: RenameResult,
 }
 
@@ -84,14 +87,83 @@ impl State {
     }
 }
 
-fn ellipsis(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
-        t.push('…');
-        t
+/// 对话框可见文案（跟随系统 UI 语言）。
+fn title_text() -> PCWSTR {
+    crate::tw!("重命名设备", "Rename Device")
+}
+
+fn ok_text() -> PCWSTR {
+    crate::tw!("确定", "OK")
+}
+
+fn cancel_text() -> PCWSTR {
+    crate::tw!("取消", "Cancel")
+}
+
+fn reset_text() -> PCWSTR {
+    crate::tw!("恢复默认", "Reset")
+}
+
+/// 标签前缀：中文用全角冒号，英文用 `Original: `。
+fn label_prefix() -> &'static str {
+    crate::i18n::tr("原名：", "Original: ")
+}
+
+/// `PCWSTR` 转 `String`（仅测量/测试用）。
+///
+/// SAFETY: 调用方只传 `title_text` 等 `tw!` 返回的静态 NUL 结尾字面量。
+fn pcwstr_string(p: PCWSTR) -> String {
+    unsafe { p.to_string().unwrap_or_default() }
+}
+
+/// 标签文案：`前缀 + 原名`；超过控件宽度时按实测像素截断并追加 `…`，
+/// 中英文都不会被 STATIC 控件裁掉尾部。
+fn label_text(original: &str, max_px: i32, measure: &mut impl FnMut(&str) -> i32) -> String {
+    let prefix = label_prefix();
+    let full = format!("{prefix}{original}");
+    if measure(&full) <= max_px {
+        return full;
     }
+    let chars: Vec<char> = original.chars().collect();
+    let candidate = |k: usize| format!("{prefix}{}…", chars[..k].iter().collect::<String>());
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if measure(&candidate(mid)) <= max_px {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let out = candidate(lo);
+    if measure(&out) <= max_px {
+        return out;
+    }
+    // 极端窄窗口：连「前缀 + …」都放不下时只留省略号（再放不下就空串）。
+    if measure("…") <= max_px {
+        "…".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// 按钮宽度：基准设计宽度与「实测文字宽 + 内边距」取大者（英文文案不被裁剪）。
+fn fit_button_width(base_px: i32, text_px: i32, pad_px: i32) -> i32 {
+    base_px.max(text_px.saturating_add(pad_px))
+}
+
+/// 三个按钮的像素宽度（OK、Cancel、Reset）。
+fn button_widths(
+    base_ok: i32,
+    base_wide: i32,
+    pad_x: i32,
+    measure: &mut impl FnMut(&str) -> i32,
+) -> (i32, i32, i32) {
+    let ok = fit_button_width(base_ok, measure(&pcwstr_string(ok_text())), pad_x);
+    let cancel = fit_button_width(base_ok, measure(&pcwstr_string(cancel_text())), pad_x);
+    let reset = fit_button_width(base_wide, measure(&pcwstr_string(reset_text())), pad_x);
+    (ok, cancel, reset)
 }
 
 unsafe fn state_of(hwnd: HWND) -> *mut State {
@@ -117,10 +189,36 @@ fn set_font(child: HWND, font: HGDIOBJ) {
 unsafe fn create_children(hwnd: HWND, st: &mut State) -> bool {
     let font = GetStockObject(DEFAULT_GUI_FONT);
     let hinst = HINSTANCE(GetModuleHandleW(PCWSTR::null()).unwrap().0);
-    let label: Vec<u16> = format!("原名：{}", ellipsis(&st.original, MAX_ORIG_CHARS))
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+
+    // 先用对话框实际字体实测文字宽度：标签超出客户区就截断并加省略号，
+    // 按钮文案（英文更长）比基准宽时按实测宽度扩展，均不被裁剪。
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let cw = if rc.right > rc.left {
+        rc.right - rc.left
+    } else {
+        st.sc(CLIENT_W)
+    };
+    let inner_w = (cw - st.sc(PAD) * 2).max(0);
+    let (label, ok_w, cancel_w, reset_w) = {
+        let dc = GetDC(HWND::default());
+        let old_font = SelectObject(dc, font);
+        let mut measure = |s: &str| crate::draw::text_size(dc, s).0;
+        let label = label_text(&st.original, inner_w, &mut measure);
+        let (ok_w, cancel_w, reset_w) = button_widths(
+            st.sc(BTN_W),
+            st.sc(BTN_W_WIDE),
+            st.sc(BTN_PAD_X),
+            &mut measure,
+        );
+        let _ = SelectObject(dc, old_font);
+        let _ = ReleaseDC(HWND::default(), dc);
+        (label, ok_w, cancel_w, reset_w)
+    };
+    st.btn_ok_w = ok_w;
+    st.btn_cancel_w = cancel_w;
+    st.btn_reset_w = reset_w;
+    let label: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
 
     st.label_hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0),
@@ -157,7 +255,7 @@ unsafe fn create_children(hwnd: HWND, st: &mut State) -> bool {
     st.ok_btn = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         w!("BUTTON"),
-        w!("确定"),
+        ok_text(),
         WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32),
         0,
         0,
@@ -173,7 +271,7 @@ unsafe fn create_children(hwnd: HWND, st: &mut State) -> bool {
     st.cancel_btn = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         w!("BUTTON"),
-        w!("取消"),
+        cancel_text(),
         WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32),
         0,
         0,
@@ -189,7 +287,7 @@ unsafe fn create_children(hwnd: HWND, st: &mut State) -> bool {
     st.reset_btn = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         w!("BUTTON"),
-        w!("恢复默认"),
+        reset_text(),
         WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32),
         0,
         0,
@@ -211,7 +309,13 @@ unsafe fn create_children(hwnd: HWND, st: &mut State) -> bool {
         return false;
     }
 
-    for child in [st.label_hwnd, st.edit, st.ok_btn, st.cancel_btn, st.reset_btn] {
+    for child in [
+        st.label_hwnd,
+        st.edit,
+        st.ok_btn,
+        st.cancel_btn,
+        st.reset_btn,
+    ] {
         if !child.0.is_null() {
             set_font(child, font);
         }
@@ -255,11 +359,11 @@ unsafe fn layout_children(hwnd: HWND) {
         BOOL(1),
     );
     let by = ch - s(PAD) - s(BTN_H);
-    let _ = MoveWindow(st.reset_btn, s(PAD), by, s(BTN_W_WIDE), s(BTN_H), BOOL(1));
-    let cx = cw - s(PAD) - s(BTN_W);
-    let _ = MoveWindow(st.cancel_btn, cx, by, s(BTN_W), s(BTN_H), BOOL(1));
-    let ox = cx - s(BTN_GAP) - s(BTN_W);
-    let _ = MoveWindow(st.ok_btn, ox, by, s(BTN_W), s(BTN_H), BOOL(1));
+    let _ = MoveWindow(st.reset_btn, s(PAD), by, st.btn_reset_w, s(BTN_H), BOOL(1));
+    let cx = cw - s(PAD) - st.btn_cancel_w;
+    let _ = MoveWindow(st.cancel_btn, cx, by, st.btn_cancel_w, s(BTN_H), BOOL(1));
+    let ox = cx - s(BTN_GAP) - st.btn_ok_w;
+    let _ = MoveWindow(st.ok_btn, ox, by, st.btn_ok_w, s(BTN_H), BOOL(1));
 }
 
 unsafe extern "system" fn dlg_proc(
@@ -378,6 +482,9 @@ pub fn prompt(parent: HWND, dpi: i32, original: &str, current: Option<&str>) -> 
             ok_btn: HWND::default(),
             cancel_btn: HWND::default(),
             reset_btn: HWND::default(),
+            btn_ok_w: BTN_W,
+            btn_cancel_w: BTN_W,
+            btn_reset_w: BTN_W_WIDE,
             result: RenameResult::Cancelled,
         };
 
@@ -409,7 +516,7 @@ pub fn prompt(parent: HWND, dpi: i32, original: &str, current: Option<&str>) -> 
         let hwnd = match CreateWindowExW(
             ex,
             w!("BtBatteryBarRename"),
-            w!("重命名设备"),
+            title_text(),
             style,
             x,
             y,
@@ -453,5 +560,114 @@ pub fn prompt(parent: HWND, dpi: i32, original: &str, current: Option<&str>) -> 
         }
         // 窗口已销毁：GWLP_USERDATA 链上无人再用 state_ptr，直接读绑定返回。
         state.result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 与字体无关的近似测量：CJK 按 12px、其余按 7px（保证测试可在任意机器跑）。
+    fn mock_measure(s: &str) -> i32 {
+        s.chars()
+            .map(|c| if (c as u32) >= 0x2E80 { 12 } else { 7 })
+            .sum()
+    }
+
+    fn fit_label(original: &str, max_px: i32) -> String {
+        let mut m = |s: &str| mock_measure(s);
+        label_text(original, max_px, &mut m)
+    }
+
+    #[test]
+    fn dialog_visible_texts_follow_language() {
+        crate::i18n::with_lang(true, || {
+            assert_eq!(pcwstr_string(title_text()), "重命名设备");
+            assert_eq!(pcwstr_string(ok_text()), "确定");
+            assert_eq!(pcwstr_string(cancel_text()), "取消");
+            assert_eq!(pcwstr_string(reset_text()), "恢复默认");
+            assert_eq!(label_prefix(), "原名：");
+        });
+        crate::i18n::with_lang(false, || {
+            assert_eq!(pcwstr_string(title_text()), "Rename Device");
+            assert_eq!(pcwstr_string(ok_text()), "OK");
+            assert_eq!(pcwstr_string(cancel_text()), "Cancel");
+            assert_eq!(pcwstr_string(reset_text()), "Reset");
+            assert_eq!(label_prefix(), "Original: ");
+        });
+    }
+
+    #[test]
+    fn short_original_name_is_shown_untruncated_in_both_languages() {
+        crate::i18n::with_lang(true, || {
+            assert_eq!(fit_label("前行者 X87", 356), "原名：前行者 X87");
+        });
+        crate::i18n::with_lang(false, || {
+            assert_eq!(fit_label("Keychron K3", 356), "Original: Keychron K3");
+        });
+    }
+
+    #[test]
+    fn long_name_is_ellipsized_to_fit_within_label_width_in_both_languages() {
+        for zh in [true, false] {
+            crate::i18n::with_lang(zh, || {
+                let max = 356;
+                for long in ["A".repeat(200), "前行者".repeat(80)] {
+                    let got = fit_label(&long, max);
+                    let width = mock_measure(&got);
+                    assert!(width <= max, "zh={zh} width={width} text={got}");
+                    assert!(got.starts_with(label_prefix()));
+                    assert!(got.ends_with('…'), "超宽标签必须以省略号结尾: {got}");
+                    let kept = got
+                        .strip_prefix(label_prefix())
+                        .unwrap()
+                        .strip_suffix('…')
+                        .unwrap();
+                    assert!(!kept.is_empty());
+                    assert!(long.starts_with(kept), "只截尾部，保留原名开头的字符");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn label_degrades_to_ellipsis_when_nothing_else_fits() {
+        crate::i18n::with_lang(false, || {
+            // 「Original: …」已超宽，但单独的省略号还放得下。
+            assert_eq!(fit_label("abc", 14), "…");
+            // 连省略号都放不下：不返回超宽文本。
+            assert_eq!(fit_label("abc", 0), "");
+        });
+    }
+
+    #[test]
+    fn button_widths_fit_text_plus_padding_in_both_languages() {
+        for zh in [true, false] {
+            crate::i18n::with_lang(zh, || {
+                for dpi in [96, 144, 192] {
+                    let sc = |v: i32| (v * dpi + 48) / 96;
+                    let mut m = |s: &str| mock_measure(s);
+                    let (ok, cancel, reset) =
+                        button_widths(sc(BTN_W), sc(BTN_W_WIDE), sc(BTN_PAD_X), &mut m);
+                    // 中文布局保持原设计宽度，不因改造变窄。
+                    assert!(ok >= sc(BTN_W));
+                    assert!(cancel >= sc(BTN_W));
+                    assert!(reset >= sc(BTN_W_WIDE));
+                    // 英文/中文文案 + 左右内边距都完整落在按钮内（不裁剪）。
+                    assert!(ok >= mock_measure(&pcwstr_string(ok_text())) + sc(BTN_PAD_X));
+                    assert!(cancel >= mock_measure(&pcwstr_string(cancel_text())) + sc(BTN_PAD_X));
+                    assert!(reset >= mock_measure(&pcwstr_string(reset_text())) + sc(BTN_PAD_X));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn button_widths_expand_for_wide_labels() {
+        let mut wide = |_: &str| 300;
+        assert_eq!(
+            button_widths(BTN_W, BTN_W_WIDE, BTN_PAD_X, &mut wide),
+            (316, 316, 316)
+        );
     }
 }

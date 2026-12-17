@@ -11,9 +11,11 @@ use windows::Win32::Devices::HumanInterfaceDevice::{HidD_FlushQueue, HidD_SetNum
 use windows::Win32::Foundation::CloseHandle;
 
 use crate::hid::{
-    HidDevice, devices_from_raw, enumerate_ex, is_compx_vid, is_hidpp_vid, is_io_pending,
-    is_sonix_vid, is_vendor_page, list_hid_paths, note_live_battery, open_hid, overlapped_read,
-    parse_sonix_battery, poke_sonix_status, probe_one, query_compx_battery, query_via_alive,
+    HEADSET_MISS_LIMIT, HEADSET_PERIOD, HeadsetQuery, HidDevice, devices_from_raw, enumerate_ex,
+    headset_protocol_for_device, is_compx_vid, is_hidpp_vid, is_io_pending, is_sonix_vid,
+    is_vendor_page, list_hid_paths, note_live_battery, note_live_battery_checked,
+    note_live_offline, note_live_offline_checked, open_hid, overlapped_read, parse_sonix_battery,
+    poke_sonix_status, probe_one, query_compx_battery, query_headset_battery, query_via_alive,
     query_via_battery, sonix_rf_alive, to_hex,
 };
 use crate::model::Device;
@@ -25,12 +27,15 @@ const SONIX_WAIT_MS: u32 = 250;
 static SONIX_PKT_LOGS: AtomicU32 = AtomicU32::new(0);
 static VIA_LOGS: AtomicU32 = AtomicU32::new(0);
 
+#[derive(Debug, PartialEq, Eq)]
 enum WatchKind {
     SonixStatus,
     SonixVia,
     CompxBattery,
     /// 罗技 HID++ 特征查询（0x1002/0x1000/0x1001）。
     HidppBattery,
+    /// 额外品牌 2.4G 耳机接收器（SteelSeries / Corsair / HyperX）。
+    HeadsetBattery,
 }
 
 pub struct Watcher {
@@ -69,7 +74,15 @@ impl Drop for Watcher {
 }
 
 fn watch_kind(d: &HidDevice) -> Option<WatchKind> {
-    if d.access != "R/W" || !is_vendor_page(d.usage_page) {
+    if d.access != "R/W" {
+        return None;
+    }
+    // 耳机集合的 usage page 可能是 0x01C0（不在 >=0xFF00 的 vendor page 范围），
+    // 必须在通用 vendor page 过滤前按严格匹配识别，否则 HyperX 永远进不了 watcher。
+    if headset_protocol_for_device(d).is_some() {
+        return Some(WatchKind::HeadsetBattery);
+    }
+    if !is_vendor_page(d.usage_page) {
         return None;
     }
     if is_sonix_vid(d.vid) && (d.pid == 0xFEFE || d.pid == 0x8006) && d.input_len == 65 {
@@ -92,6 +105,37 @@ fn watch_kind(d: &HidDevice) -> Option<WatchKind> {
     None
 }
 
+struct ChildEntry {
+    stop: Arc<AtomicBool>,
+    headset: Option<(u16, u16)>,
+}
+
+/// 移除已消失的 HID 路径；若移除的是目标耳机集合，同时清掉它的
+/// LIVE_LINKS/BATTERY_CACHE，避免 30s TTL 内拔插或集合重现复用旧电量。
+fn stop_absent_children(children: &mut HashMap<String, ChildEntry>, present: &HashSet<String>) {
+    children.retain(|path, child| {
+        if present.contains(path) {
+            true
+        } else {
+            child.stop.store(true, Ordering::SeqCst);
+            if let Some((vid, pid)) = child.headset {
+                note_live_offline(vid, pid);
+            }
+            false
+        }
+    });
+}
+
+/// 新监听启动前先清掉同 VID/PID 的旧耳机链路，防止新 child 首次查询前
+/// 就被 overlay_live 套上旧电量。
+fn prepare_child_link(d: &HidDevice, kind: &WatchKind) -> Option<(u16, u16)> {
+    let headset = matches!(kind, WatchKind::HeadsetBattery).then_some((d.vid, d.pid));
+    if let Some((vid, pid)) = headset {
+        note_live_offline(vid, pid);
+    }
+    headset
+}
+
 fn supervisor(
     stop: Arc<AtomicBool>,
     kick: Arc<Mutex<bool>>,
@@ -99,7 +143,7 @@ fn supervisor(
     on_update: Arc<dyn Fn(Vec<Device>) + Send + Sync>,
 ) {
     let last_raw: Arc<Mutex<Vec<HidDevice>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut children: HashMap<String, Arc<AtomicBool>> = HashMap::new();
+    let mut children: HashMap<String, ChildEntry> = HashMap::new();
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -114,17 +158,12 @@ fn supervisor(
                     raw.push(old.clone());
                     continue;
                 }
-                if let Ok(Some(d)) = probe_one(path, false) { raw.push(d) }
+                if let Ok(Some(d)) = probe_one(path, false) {
+                    raw.push(d)
+                }
             }
         }
-        children.retain(|path, child_stop| {
-            if present.contains(path) {
-                true
-            } else {
-                child_stop.store(true, Ordering::SeqCst);
-                false
-            }
-        });
+        stop_absent_children(&mut children, &present);
         for d in &raw {
             if children.contains_key(&d.path) {
                 continue;
@@ -132,6 +171,7 @@ fn supervisor(
             let Some(kind) = watch_kind(d) else {
                 continue;
             };
+            let headset = prepare_child_link(d, &kind);
             let child_stop = Arc::new(AtomicBool::new(false));
             spawn_child(
                 d.clone(),
@@ -142,7 +182,13 @@ fn supervisor(
                 last_raw.clone(),
                 on_update.clone(),
             );
-            children.insert(d.path.clone(), child_stop);
+            children.insert(
+                d.path.clone(),
+                ChildEntry {
+                    stop: child_stop,
+                    headset,
+                },
+            );
         }
         let identity_changed = {
             last_raw
@@ -187,8 +233,8 @@ fn supervisor(
             thread::sleep(SUPERVISOR_SLICE);
         }
     }
-    for child_stop in children.values() {
-        child_stop.store(true, Ordering::SeqCst);
+    for child in children.values() {
+        child.stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -211,6 +257,7 @@ fn spawn_child(
         WatchKind::SonixVia => "hid-via",
         WatchKind::CompxBattery => "hid-compx",
         WatchKind::HidppBattery => "hid-hidpp",
+        WatchKind::HeadsetBattery => "hid-headset",
     };
     let _ = thread::Builder::new().name(name.into()).spawn(move || {
         while !parent_stop.load(Ordering::SeqCst) && !child_stop.load(Ordering::SeqCst) {
@@ -260,6 +307,14 @@ fn spawn_child(
                     &last_raw,
                     &*on_update,
                 ),
+                WatchKind::HeadsetBattery => watch_headset(
+                    handle,
+                    &d,
+                    &parent_stop,
+                    &child_stop,
+                    &last_raw,
+                    &*on_update,
+                ),
             }
             unsafe {
                 let _ = CloseHandle(handle);
@@ -297,7 +352,11 @@ fn watch_sonix(
         return;
     };
     let mut last_up = sonix_rf_alive(d.vid, d.pid, false);
-    let mut last_poke = Instant::now() - Duration::from_secs(30);
+    let mut last_poke = {
+        let t = Instant::now();
+        // checked_sub: `Instant - Duration` panics on an underflowed clock.
+        t.checked_sub(Duration::from_secs(30)).unwrap_or(t)
+    };
     let mut last_pct: Option<u8> = None;
     while !stopped(parent_stop, child_stop) {
         let mut ov = OVERLAPPED {
@@ -492,6 +551,116 @@ fn watch_compx(
     }
 }
 
+/// 额外品牌 2.4G 耳机接收器：每 HEADSET_PERIOD 查询一次；设备明确报告离线时
+/// 立即清掉链路，连续 HEADSET_MISS_LIMIT 次没有可信回复也按失联处理，
+/// 避免 overlay_live / BATTERY_CACHE 继续沿用旧电量。
+#[derive(Default)]
+struct HeadsetWatchState {
+    online: bool,
+    last_pct: Option<u8>,
+    published: bool,
+    misses: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadsetStep {
+    Battery { pct: u8, publish: bool },
+    Offline { publish: bool },
+    NoReply,
+}
+
+/// 纯状态机：首次明确 Offline / 首次 Battery / 连续 NoReply 到阈值都必须
+/// publish（包括新线程 `published=false` 时的首次 Offline），否则会残留在线 UI。
+fn headset_step(state: &mut HeadsetWatchState, result: HeadsetQuery) -> HeadsetStep {
+    match result {
+        HeadsetQuery::Battery(pct) => {
+            state.misses = 0;
+            let publish = !state.published || !state.online || state.last_pct != Some(pct);
+            state.online = true;
+            state.last_pct = Some(pct);
+            state.published = true;
+            HeadsetStep::Battery { pct, publish }
+        }
+        HeadsetQuery::Offline => {
+            state.misses = 0;
+            let publish = state.online || !state.published;
+            state.online = false;
+            state.last_pct = None;
+            state.published = true;
+            HeadsetStep::Offline { publish }
+        }
+        HeadsetQuery::NoReply => {
+            state.misses = state.misses.saturating_add(1);
+            if state.misses == HEADSET_MISS_LIMIT {
+                let publish = state.online || !state.published;
+                state.online = false;
+                state.last_pct = None;
+                state.published = true;
+                HeadsetStep::Offline { publish }
+            } else {
+                HeadsetStep::NoReply
+            }
+        }
+    }
+}
+
+fn watch_headset(
+    handle: windows::Win32::Foundation::HANDLE,
+    d: &HidDevice,
+    parent_stop: &AtomicBool,
+    child_stop: &AtomicBool,
+    last_raw: &Mutex<Vec<HidDevice>>,
+    on_update: &dyn Fn(Vec<Device>),
+) {
+    let Some(proto) = headset_protocol_for_device(d) else {
+        return;
+    };
+    let mut state = HeadsetWatchState::default();
+    while !stopped(parent_stop, child_stop) {
+        let result = unsafe { query_headset_battery(handle, proto, d.input_len, d.output_len) };
+        // IO 期间路径可能已被 supervisor 移除（拔插/集合消失），老 child 不得写回旧状态。
+        if stopped(parent_stop, child_stop) {
+            break;
+        }
+        match headset_step(&mut state, result) {
+            HeadsetStep::Battery {
+                pct,
+                publish: should_publish,
+            } => {
+                if !note_live_battery_checked(d.vid, d.pid, pct, child_stop) {
+                    break;
+                }
+                if should_publish {
+                    crate::dblog::log(&format!(
+                        "headset {proto:?} {:04X}:{:04X} battery={pct}%",
+                        d.vid, d.pid
+                    ));
+                    publish(last_raw, on_update);
+                }
+            }
+            HeadsetStep::Offline {
+                publish: should_publish,
+            } => {
+                if !note_live_offline_checked(d.vid, d.pid, child_stop) {
+                    break;
+                }
+                if should_publish {
+                    crate::dblog::log(&format!(
+                        "headset {proto:?} {:04X}:{:04X} offline",
+                        d.vid, d.pid
+                    ));
+                    publish(last_raw, on_update);
+                }
+            }
+            HeadsetStep::NoReply => {}
+        }
+        let start = Instant::now();
+        while start.elapsed() < HEADSET_PERIOD && !stopped(parent_stop, child_stop) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 /// Block and print vendor packets for `seconds` (debug CLI).
 pub fn listen(seconds: u64) {
     let (devs, _) = enumerate_ex(false);
@@ -548,5 +717,335 @@ pub fn listen(seconds: u64) {
     }
     for t in threads {
         let _ = t.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ChildEntry, HeadsetQuery, HeadsetStep, HeadsetWatchState, WatchKind, headset_step,
+        prepare_child_link, stop_absent_children, watch_kind,
+    };
+    use crate::hid::{
+        HidDevice, global_state_guard, note_live_battery, note_live_offline, overlay_live,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[allow(clippy::too_many_arguments)]
+    fn hid(
+        vid: u16,
+        pid: u16,
+        path: &str,
+        usage_page: u16,
+        usage: u16,
+        input_len: u16,
+        output_len: u16,
+        access: &'static str,
+    ) -> HidDevice {
+        HidDevice {
+            path: path.to_string(),
+            vid,
+            pid,
+            usage_page,
+            usage,
+            input_len,
+            output_len,
+            feature_len: 0,
+            product: String::new(),
+            manufacturer: String::new(),
+            access,
+            battery: None,
+            feature_hex: String::new(),
+            debug: String::new(),
+            link_up: false,
+        }
+    }
+
+    #[test]
+    fn watch_kind_includes_headsets_and_preserves_existing_kinds() {
+        let ss = hid(
+            0x1038,
+            0x12AD,
+            r"\\?\hid#vid_1038&pid_12ad&mi_05#7&0",
+            0xFF43,
+            0x0202,
+            31,
+            31,
+            "R/W",
+        );
+        assert_eq!(watch_kind(&ss), Some(WatchKind::HeadsetBattery));
+
+        let cs = hid(
+            0x1B1C,
+            0x0A55,
+            r"\\?\hid#vid_1b1c&pid_0a55&mi_03#7&0",
+            0xFFC5,
+            0x0001,
+            5,
+            2,
+            "R/W",
+        );
+        assert_eq!(watch_kind(&cs), Some(WatchKind::HeadsetBattery));
+
+        // HyperX 的耳机集合 usage page 是 0x01C0（不在 >=0xFF00 的通用 vendor page 范围），
+        // 必须在 vendor page 过滤前识别，否则 GUI 永远不会轮询它。
+        let hx = hid(
+            0x03F0,
+            0x02CC,
+            r"\\?\hid#vid_03f0&pid_02cc&mi_03#7&0",
+            0x01C0,
+            0x0001,
+            64,
+            64,
+            "R/W",
+        );
+        assert_eq!(watch_kind(&hx), Some(WatchKind::HeadsetBattery));
+
+        // 错误集合/权限/长度不得进入耳机分支；0xFF00 的其他集合不得误匹配。
+        let cs_wrong_page = hid(
+            0x1B1C,
+            0x0A55,
+            r"\\?\hid#vid_1b1c&pid_0a55&mi_03#7&0",
+            0xFF00,
+            0x0001,
+            5,
+            2,
+            "R/W",
+        );
+        assert_eq!(watch_kind(&cs_wrong_page), None);
+        let hx_wrong_page = hid(
+            0x03F0,
+            0x02CC,
+            r"\\?\hid#vid_03f0&pid_02cc&mi_03#7&0",
+            0xFF00,
+            0x0001,
+            64,
+            64,
+            "R/W",
+        );
+        assert_eq!(watch_kind(&hx_wrong_page), None);
+        let ss_wrong_iface = hid(
+            0x1038,
+            0x12AD,
+            r"\\?\hid#vid_1038&pid_12ad&mi_03#7&0",
+            0xFF43,
+            0x0202,
+            31,
+            31,
+            "R/W",
+        );
+        assert_eq!(watch_kind(&ss_wrong_iface), None);
+        let ss_zero = hid(
+            0x1038,
+            0x12AD,
+            r"\\?\hid#vid_1038&pid_12ad&mi_05#7&0",
+            0xFF43,
+            0x0202,
+            31,
+            31,
+            "ZERO",
+        );
+        assert_eq!(watch_kind(&ss_zero), None);
+        let ss_short = hid(
+            0x1038,
+            0x12AD,
+            r"\\?\hid#vid_1038&pid_12ad&mi_05#7&0",
+            0xFF43,
+            0x0202,
+            2,
+            31,
+            "R/W",
+        );
+        assert_eq!(watch_kind(&ss_short), None);
+
+        let compx = hid(
+            0x373B,
+            0x101B,
+            r"\\?\hid#vid_373b&pid_101b&mi_01#7&0",
+            0xFF02,
+            0x0002,
+            17,
+            17,
+            "R/W",
+        );
+        assert_eq!(watch_kind(&compx), Some(WatchKind::CompxBattery));
+        let sonix = hid(
+            0x0C45,
+            0xFEFE,
+            r"\\?\hid#vid_0c45&pid_fefe&mi_04#7&0",
+            0xFF59,
+            0x0061,
+            65,
+            65,
+            "R/W",
+        );
+        assert_eq!(watch_kind(&sonix), Some(WatchKind::SonixStatus));
+        let hidpp = hid(
+            0x046D,
+            0xC52B,
+            r"\\?\hid#vid_046d&pid_c52b&mi_02#7&0",
+            0xFF00,
+            0x0001,
+            20,
+            20,
+            "R/W",
+        );
+        assert_eq!(watch_kind(&hidpp), Some(WatchKind::HidppBattery));
+    }
+
+    #[test]
+    fn headset_step_publishes_first_offline_and_no_reply_threshold() {
+        let mut state = HeadsetWatchState::default();
+        // 新 child 初始 online=false：首次明确 Offline 也必须 publish，清掉可能的残留在线 UI。
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::Offline),
+            HeadsetStep::Offline { publish: true }
+        );
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::Offline),
+            HeadsetStep::Offline { publish: false }
+        );
+
+        let mut state = HeadsetWatchState::default();
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::Battery(0)),
+            HeadsetStep::Battery {
+                pct: 0,
+                publish: true
+            }
+        );
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::Battery(0)),
+            HeadsetStep::Battery {
+                pct: 0,
+                publish: false
+            }
+        );
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::Battery(55)),
+            HeadsetStep::Battery {
+                pct: 55,
+                publish: true
+            }
+        );
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::NoReply),
+            HeadsetStep::NoReply
+        );
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::NoReply),
+            HeadsetStep::NoReply
+        );
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::NoReply),
+            HeadsetStep::Offline { publish: true }
+        );
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::NoReply),
+            HeadsetStep::NoReply
+        );
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::Battery(55)),
+            HeadsetStep::Battery {
+                pct: 55,
+                publish: true
+            }
+        );
+    }
+
+    #[test]
+    fn headset_step_never_published_publishes_after_three_no_replies() {
+        let mut state = HeadsetWatchState::default();
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::NoReply),
+            HeadsetStep::NoReply
+        );
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::NoReply),
+            HeadsetStep::NoReply
+        );
+        assert_eq!(
+            headset_step(&mut state, HeadsetQuery::NoReply),
+            HeadsetStep::Offline { publish: true }
+        );
+    }
+
+    #[test]
+    fn removing_headset_child_clears_live_link_until_new_listener() {
+        let _guard = global_state_guard();
+        let ss = hid(
+            0x1038,
+            0x12AD,
+            r"\\?\hid#vid_1038&pid_12ad&mi_05#7&0",
+            0xFF43,
+            0x0202,
+            31,
+            31,
+            "R/W",
+        );
+        note_live_offline(0x1038, 0x12AD);
+        note_live_battery(0x1038, 0x12AD, 75);
+
+        let mut children = HashMap::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        children.insert(
+            ss.path.clone(),
+            ChildEntry {
+                stop: stop.clone(),
+                headset: Some((0x1038, 0x12AD)),
+            },
+        );
+        stop_absent_children(&mut children, &HashSet::new());
+        assert!(stop.load(Ordering::SeqCst));
+        assert!(children.is_empty());
+        let mut raw = [ss.clone()];
+        overlay_live(&mut raw);
+        assert!(!raw[0].link_up);
+        assert_eq!(raw[0].battery, None);
+
+        // 新监听启动前也会清掉旧链路。
+        note_live_battery(0x1038, 0x12AD, 75);
+        assert_eq!(
+            prepare_child_link(&ss, &WatchKind::HeadsetBattery),
+            Some((0x1038, 0x12AD))
+        );
+        let mut raw = [ss];
+        overlay_live(&mut raw);
+        assert!(!raw[0].link_up);
+        assert_eq!(raw[0].battery, None);
+    }
+
+    #[test]
+    fn removing_non_headset_child_keeps_headset_live_link() {
+        let _guard = global_state_guard();
+        note_live_battery(0x1B1C, 0x0A55, 22);
+        let mut children = HashMap::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        children.insert(
+            "other".to_string(),
+            ChildEntry {
+                stop: stop.clone(),
+                headset: None,
+            },
+        );
+        stop_absent_children(&mut children, &HashSet::new());
+        assert!(stop.load(Ordering::SeqCst));
+        let cs = hid(
+            0x1B1C,
+            0x0A55,
+            r"\\?\hid#vid_1b1c&pid_0a55&mi_03#7&0",
+            0xFFC5,
+            0x0001,
+            5,
+            2,
+            "R/W",
+        );
+        let mut raw = [cs];
+        overlay_live(&mut raw);
+        assert!(raw[0].link_up);
+        assert_eq!(raw[0].battery, Some(22));
+        note_live_offline(0x1B1C, 0x0A55);
     }
 }
