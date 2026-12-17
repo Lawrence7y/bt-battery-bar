@@ -15,7 +15,7 @@
 [![CI](https://github.com/Lawrence7y/bt-battery-bar/actions/workflows/ci.yml/badge.svg)](https://github.com/Lawrence7y/bt-battery-bar/actions/workflows/ci.yml)
 [![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-5.0★%20·%20678%20Installs-0078D4?style=flat-square&logo=microsoft&logoColor=white)](https://apps.microsoft.com/detail/9P6547H7G37P)
 [![Conversion](https://img.shields.io/badge/Store%20自然转化率-18.84%25-16A34A?style=flat-square)](https://apps.microsoft.com/detail/9P6547H7G37P)
-[![Version](https://img.shields.io/badge/Release-v0.1.4-2ea44f?style=flat-square)](https://github.com/Lawrence7y/bt-battery-bar/releases/latest)
+[![Version](https://img.shields.io/github/v/release/Lawrence7y/bt-battery-bar?style=flat-square&label=Release&color=2ea44f)](https://github.com/Lawrence7y/bt-battery-bar/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](#设备兼容性)
 [![Rust](https://img.shields.io/badge/Rust-1.88%2B-DEA584?style=flat-square&logo=rust&logoColor=white)](https://rustup.rs)
 [![Binary](https://img.shields.io/badge/单文件体积-~625%20KB-0EA5E9?style=flat-square)](#设计取舍与商店表现)
@@ -47,7 +47,7 @@
 - **真正嵌入任务栏而非悬浮遮挡**：拒绝“置顶悬浮窗”的捷径，通过 `WS_CHILD + SetParent` 嵌入 `Shell_TrayWnd`，不挡全屏视频/游戏、不被开始菜单覆盖，并配套 Explorer 重启自愈与安全降级。
 - **克制的视觉降噪**：默认“颜色只标异常”（正常中性色、低电量砖红、离线降灰），自动采样任务栏底色适配深浅壁纸；提供宽度仅约 40% 的“电池图标”形态、设备图标形态与设备短别名，解决任务栏拥挤痛点。
 - **Microsoft Store 真实自然表现**（2026-08-31 上架至 2026-12，Partner Center 后台实测，零买量）：
-  - **3.69K** 商店页曝光 → **678** 次商店安装（近 30 天新增 **301** 次），自然转化率 **18.84%**，安装成功率 **100%**，装后首启率 **76.8%**（526 / 685）；
+  - **3.69K** 商店页曝光 → **678** 次商店安装（近 30 天新增 **301** 次），自然转化率 **18.84%**，安装成功率 **100%**，装后首启率 **76.8%**；
   - 覆盖中国（23.9%）、美国（11.6%）、德国、俄罗斯、英国、日本、巴西等多国市场，叠加 GitHub Release 下载累计 **870+ 次全渠道分发**，商店评分 **5.0**。
 
 ## 设备兼容性
@@ -83,6 +83,8 @@ BtBatteryBar 已上架 Microsoft Store，点击下方徽章或搜索「**BtBatte
 </a>
 
 商店版优势：微软重新签名、自动更新、可从「设置 → 应用」干净卸载。
+
+> 注：`v0.1.4` 正在 Microsoft Store 审核中；如果想立即体验新形态、重命名设备与设备详情面板，可先从下方 GitHub Release 下载。
 
 ### 方式二：GitHub 下载
 
@@ -136,12 +138,14 @@ BtBatteryBar 已上架 Microsoft Store，点击下方徽章或搜索「**BtBatte
 
 | 菜单 | 说明 |
 |---|---|
-| 显示/隐藏电量条 | 开关任务栏内嵌迷你条 |
+| 显示/隐藏电量条 | 开关任务栏内嵌迷你条（显示 → 显示电量条） |
+| 位置 | 显示 → 位置：靠左 / 靠右，调整电量条在任务栏中的停靠侧 |
 | 字号 | 小 / 标准 / 大 / 特大（默认「标准」；150% 缩放下字体约 19.5px，觉得大就选「小」） |
 | 形态 | 名称 + 电量（默认）/ 电池图标 / 设备图标（三种形态见下；存入 `settings.json` 的 `strip_style`） |
 | 立即刷新 | 立刻扫描一次 |
 | 设备详情… | 打开设备详情面板（与点击条尾 `+n` 相同；没有设备时也可打开） |
 | 重置设备排序 | 清空固定与手动顺序，恢复自然顺序（已连接优先、按名称） |
+| 显示未连接 / 离线设备 | 设备 → 显示未连接 / 离线设备：控制是否在电量条中列出已记住的离线设备 |
 | 轮询间隔 | 10 秒 / 30 秒 / 1 分钟 / 5 分钟（无设备连接时自动按 15s 扫描以便及时发现新连接；蓝牙设备上下线由系统事件即时触发刷新） |
 | 开机自启 | 写入 HKCU Run，随系统启动 |
 | 低电量提醒 | 全局阈值 10% / 20% / 30%（默认 20%）；电量 ≤ 阈值时托盘气泡提醒（同一设备每 30 分钟最多一次）；可对单台设备覆盖或设为不提醒 |
@@ -197,7 +201,7 @@ BtBatteryBar 已上架 Microsoft Store，点击下方徽章或搜索「**BtBatte
 
 ### 性能与实时性
 
-见 [⚡ 快速且省资源](#-快速且省资源)：事件驱动 + GATT Notify + 带超时的并行扫描 + 缓存发现，配合稀疏轮询与自适应间隔（有设备按设定间隔，无连接按 15s），兼顾实时性与功耗。
+见上方「功能清单、菜单与显示样式 → ⚡ 快速且省资源」：事件驱动 + GATT Notify + 带超时的并行扫描 + 缓存发现，配合稀疏轮询与自适应间隔（有设备按设定间隔，无连接按 15s），兼顾实时性与功耗。
 
 ## 🛠️ 命令行
 
